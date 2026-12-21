@@ -526,9 +526,6 @@ pub fn outdated(
     greedy_latest: bool,
     greedy_auto: bool,
 ) -> Result<Vec<OutdatedCask>> {
-    if !ctx.config.platform.is_macos() {
-        return Ok(Vec::new());
-    }
     let config = ctx.config.clone();
     let index = ctx.index()?;
     Ok(installer::outdated(
