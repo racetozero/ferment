@@ -139,9 +139,11 @@ impl Runner<'_> {
         let condition = guard.get("condition").and_then(Value::as_str).unwrap_or("");
         Ok(match condition {
             "if_exists" | "unless_exists" => {
+                // A guard names its path inline (`"path": "...", "base": ...`),
+                // as node's does; a step's paths are objects.
                 let exists = guard
                     .get("path")
-                    .map(|spec| self.path(spec))
+                    .map(|spec| self.path(if spec.is_string() { guard } else { spec }))
                     .transpose()?
                     .is_some_and(|path| self.glob(&path).iter().any(|p| p.exists()));
                 exists == (condition == "if_exists")
@@ -890,5 +892,48 @@ mod tests {
             "17.2"
         );
         assert!(!dir.path().join("var/log/x.log").exists());
+    }
+
+    /// node's steps from the API: the `remove` guard gives its path inline.
+    #[test]
+    fn node_npm_steps_run_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::from_env();
+        config.paths.prefix = dir.path().to_path_buf();
+        config.paths.cellar = dir.path().join("Cellar");
+        let keg = Keg::new(&config.paths, "node", "26.15.1_2");
+        let npm = keg.path.join("libexec/lib/node_modules/npm");
+        std::fs::create_dir_all(npm.join("bin")).unwrap();
+        std::fs::write(npm.join("bin/npm-cli.js"), b"x").unwrap();
+        std::fs::write(npm.join("bin/npx-cli.js"), b"x").unwrap();
+        let record: FormulaRecord = serde_json::from_value(serde_json::json!({
+            "stable_version": "26.15.1",
+            "post_install_steps": [
+                {"type": "mkdir_p", "path": {"path": "{{HOMEBREW_PREFIX}}/lib/node_modules"}},
+                {"type": "remove", "recursive": true,
+                 "paths": [{"path": "{{HOMEBREW_PREFIX}}/lib/node_modules/npm"}],
+                 "guards": [{"condition": "if_exists", "id": "1",
+                             "path": "{{HOMEBREW_PREFIX}}/lib/node_modules/npm"}]},
+                {"type": "copy", "recursive": true,
+                 "source": {"path": "{{libexec}}/lib/node_modules/npm"},
+                 "target": {"path": "{{HOMEBREW_PREFIX}}/lib/node_modules"}},
+                {"type": "symlink", "force": true,
+                 "source": {"path": "{{HOMEBREW_PREFIX}}/lib/node_modules/npm/bin/npm-cli.js"},
+                 "target": {"path": "{{bin}}/npm"}}
+            ]
+        }))
+        .unwrap();
+        for _ in 0..2 {
+            run(&config, &keg, &record).unwrap();
+        }
+        assert!(
+            dir.path()
+                .join("lib/node_modules/npm/bin/npx-cli.js")
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read_link(keg.path.join("bin/npm")).unwrap(),
+            dir.path().join("lib/node_modules/npm/bin/npm-cli.js")
+        );
     }
 }
