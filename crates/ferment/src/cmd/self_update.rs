@@ -83,11 +83,27 @@ pub fn update_notice(ctx: &Ctx) -> Option<String> {
     })
 }
 
+/// The running binary, and whether it was removed while it ran. Linux names
+/// such a binary `<path> (deleted)`: when `fm upgrade` upgrades the
+/// `racetozero/tap/ferment` formula, the old keg it runs from is removed.
+fn running_exe() -> std::io::Result<(PathBuf, bool)> {
+    let exe = std::env::current_exe()?;
+    Ok(
+        match exe
+            .to_str()
+            .and_then(|path| path.strip_suffix(" (deleted)"))
+        {
+            Some(path) => (PathBuf::from(path), true),
+            None => (exe, false),
+        },
+    )
+}
+
 /// `Some(keg path)` when this binary lives in a Homebrew/ferment Cellar.
 fn installed_by_package_manager() -> Option<PathBuf> {
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .ok()?;
+    let (exe, _) = running_exe().ok()?;
+    // A removed binary cannot be resolved, but Linux gives its real path.
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     exe.ancestors()
         .find(|dir| {
             dir.parent()
@@ -252,7 +268,13 @@ fn install_release(
         .into_iter()
         .find(|path| path.is_file())
     };
-    let exe = std::env::current_exe().context("find the running ferment binary")?;
+    let (exe, removed) = running_exe().context("find the running ferment binary")?;
+    if removed {
+        bail!(
+            "{} was removed or replaced while fm ran, so it cannot be updated in place; nothing was replaced.\nRun `fm --version` to see the installed version, and `fm self-update` to update it",
+            exe.display()
+        );
+    }
     // `self_replace` follows a link without resolving a relative target, so
     // through `brew` (an `fm install-alias` link) it could replace another file.
     if exe
