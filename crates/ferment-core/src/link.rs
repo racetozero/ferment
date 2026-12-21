@@ -303,17 +303,21 @@ impl Linker<'_> {
                 Ok(())
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                // A dangling symlink is replaced; anything live is a conflict.
-                if std::fs::metadata(dst).is_err() {
+                let owner = resolved(dst).and_then(|target| owning_formula(self.paths, &target));
+                let name = &self.keg.name;
+                // A dangling symlink is replaced, and so is a link into another
+                // version of this formula: an upgrade unlinks only the version
+                // `var/homebrew/linked` names, so a link left by a version that
+                // lost its record (or kept by HOMEBREW_NO_INSTALL_CLEANUP)
+                // would block every later upgrade. Anything else is a conflict.
+                if std::fs::metadata(dst).is_err() || owner.as_ref() == Some(name) {
                     std::fs::remove_file(dst)?;
                     make_relative_symlink(dst, src)?;
                     self.report.created += 1;
                     return Ok(());
                 }
                 let rel = rel_to_keg.display();
-                let name = &self.keg.name;
                 let target = dst.display();
-                let owner = resolved(dst).and_then(|target| owning_formula(self.paths, &target));
                 let reason = match owner {
                     Some(other) if other != *name => format!(
                         "is a symlink belonging to {other}. You can unlink it:\n  fm unlink {other}"
@@ -737,6 +741,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.created, 2);
+    }
+
+    /// An upgrade unlinks only the version the linked record names; a link
+    /// that another version left without a record must not block the new one.
+    #[test]
+    fn links_of_another_version_are_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let old = Keg::new(&paths, "node", "26.15.0");
+        let new = Keg::new(&paths, "node", "26.15.1");
+        let other = Keg::new(&paths, "node@24", "24.1.0");
+        touch(&old.path.join("bin/node"));
+        touch(&new.path.join("bin/node"));
+        touch(&other.path.join("bin/corepack"));
+        touch(&new.path.join("bin/corepack"));
+        link(&paths, &old, LinkOptions::default()).unwrap();
+        link(&paths, &other, LinkOptions::default()).unwrap();
+        std::fs::remove_file(paths.linked().join("node")).unwrap();
+        let error = link(&paths, &new, LinkOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("belonging to node@24"), "{error}");
+        std::fs::remove_file(dir.path().join("bin/corepack")).unwrap();
+        link(&paths, &new, LinkOptions::default()).unwrap();
+        assert_eq!(
+            std::fs::read_link(dir.path().join("bin/node")).unwrap(),
+            Path::new("../Cellar/node/26.15.1/bin/node")
+        );
     }
 
     #[test]
