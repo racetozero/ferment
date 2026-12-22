@@ -25,6 +25,20 @@ parallel; names can be user/repo/name for a third-party tap.
       --agent              One JSON line on stdout, for coding agents",
     ),
     (
+        &["fetch"],
+        "Usage: fm fetch [options] formula [...]
+       fm fetch --cask cask [...]
+
+Download bottles or casks into the cache without installing them.
+Casks can be named as user/repo/token for a third-party tap.
+
+      --formula, --formulae  Treat every name as a formula (default)
+      --deps                 Include formula dependencies
+      --cask, --casks        Treat every name as a cask
+  -f, --force                Delete a cached cask download and download it again
+      --agent                One JSON line on stdout, for coding agents",
+    ),
+    (
         &["reinstall"],
         "Usage: fm reinstall [options] formula|cask [...]
 

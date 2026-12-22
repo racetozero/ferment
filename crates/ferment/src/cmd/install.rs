@@ -476,16 +476,32 @@ pub fn upgrade(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
 }
 
 pub fn fetch(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
+    let cask_only = args.flag(&["--cask", "--casks"]);
+    let formula_only = args.flag(&["--formula", "--formulae"]);
     let deps = args.flag(&["--deps"]);
-    args.flag(&[
-        "--force",
-        "-f",
-        "--retry",
-        "--formula",
-        "--formulae",
-        "--force-bottle",
-    ]);
+    let force_bottle = args.flag(&["--force-bottle"]);
+    let force = args.flag(&["--force", "-f"]);
+    args.flag(&["--retry"]);
     let names = args.named()?;
+    if cask_only {
+        for (set, other) in [
+            (formula_only, "--formula"),
+            (deps, "--deps"),
+            (force_bottle, "--force-bottle"),
+        ] {
+            if set {
+                bail!(
+                    "Invalid usage: Options --cask and {other} are mutually exclusive.\nRemove {other} to fetch casks, or remove --cask to fetch formulae"
+                );
+            }
+        }
+        if names.is_empty() {
+            bail!(
+                "Invalid usage: This command requires at least 1 cask argument.\nExample: fm fetch --cask firefox"
+            );
+        }
+        return super::cask::fetch_casks(ctx, &names, force);
+    }
     if names.is_empty() {
         bail!(
             "Invalid usage: This command requires at least 1 formula argument.\nExample: fm fetch wget"

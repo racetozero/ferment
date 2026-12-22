@@ -1,13 +1,13 @@
-//! Cask install, reinstall, upgrade, uninstall and outdated: glue between
+//! Cask fetch, install, reinstall, upgrade, uninstall and outdated: glue between
 //! the command line and `ferment_core::cask`.
 
-use super::Ctx;
+use super::{Config, Ctx, Index};
 use crate::args::Args;
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use ferment_core::cask::installer::{self, Action, Greedy, Meta, OutdatedCask, Prepared};
 use ferment_core::cask::{self, CaskOptions, fetch, state};
 use ferment_core::install::{InstallOptions, Mode};
-use ferment_core::ui;
+use ferment_core::{tap, ui};
 use serde_json::Map;
 
 /// Consume the cask-only flags (`--appdir=`, `--fontdir=`, `--language=`,
@@ -62,6 +62,139 @@ pub fn env_options() -> Result<CaskOptions> {
     Ok(options)
 }
 
+/// Resolve the cask for this machine, keeping its source name for flight blocks.
+/// Fetch stops here, before install checks, dependencies or scripts. Errors
+/// name the cask, so callers print them as they are.
+fn prepare(
+    config: &Config,
+    index: &Index,
+    token: &str,
+    options: &CaskOptions,
+) -> Result<(String, Prepared)> {
+    // A qualified name must use the local checkout when testing edits to homebrew/cask.
+    // One spelling per tap cask (`Acme/homebrew-tools/Widget` is `acme/tools/widget`).
+    let normal =
+        |name: &str| tap::split_full_name(name).map(|(tap, name)| format!("{}/{name}", tap.full()));
+    let qualified = normal(token);
+    if (qualified.is_none() || std::env::var_os("HOMEBREW_NO_INSTALL_FROM_API").is_none())
+        && let Some(id) = index.resolve_cask(qualified.as_deref().unwrap_or(token))
+    {
+        let canonical = index.cask_token(id);
+        let prepared = index
+            .cask_json(id)
+            .and_then(|json| Prepared::new(config, canonical, &json, options))
+            .with_context(|| canonical.to_owned())?;
+        return Ok((canonical.to_owned(), prepared));
+    }
+    // A bare token outside the API can name an installed tap cask.
+    let full = if let Some(qualified) = qualified {
+        qualified
+    } else if !token.contains('/')
+        && let Some(full) =
+            state::installed_tap_full_name(&config.paths, token).and_then(|full| normal(&full))
+    {
+        full
+    } else {
+        bail!(
+            "Cask '{token}' is unavailable: No Cask with this name exists. Search for it with `fm search --cask {token}`"
+        );
+    };
+    let prepared = tap::load_cask_json(config, &full, options.quiet)
+        .and_then(|(canonical, json)| Prepared::new(config, &canonical, &json, options))
+        .with_context(|| full.clone())?;
+    Ok((full, prepared))
+}
+
+/// `fm fetch --cask`: download casks into the cache without installing them.
+/// As in brew, every name is resolved before anything is downloaded.
+pub fn fetch_casks(ctx: &mut Ctx, tokens: &[String], force: bool) -> Result<u8> {
+    let config = ctx.config.clone();
+    let mut options = env_options()?;
+    options.quiet = ctx.quiet;
+    let index = ctx.index()?;
+    let mut names: Vec<&String> = Vec::new();
+    for token in tokens {
+        if !names.contains(&token) {
+            names.push(token);
+        }
+    }
+    let mut jobs: Vec<fetch::FetchJob> = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
+    let mut failed = false;
+    for token in names {
+        let job = prepare(&config, index, token, &options).and_then(|(source, prepared)| {
+            let job = prepared
+                .fetch_job(&options)
+                .with_context(|| source.clone())?;
+            Ok((source, job))
+        });
+        match job {
+            Ok((source, job)) if !sources.contains(&source) => {
+                sources.push(source);
+                jobs.push(job);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                ui::error(&format!("{error:#}"));
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        return Ok(1);
+    }
+    if sources.len() > 1 {
+        ui::say(format_args!("Fetching: {}", sources.join(", ")));
+    }
+    if force {
+        for job in &jobs {
+            if let Some(cached) = fetch::find_cached(&config, &job.url) {
+                std::fs::remove_file(&cached).with_context(|| {
+                    format!(
+                        "remove the cached download {} for --force. Check that you can write to it, or delete it by hand",
+                        cached.display()
+                    )
+                })?;
+            }
+        }
+    }
+    let runtime = ferment_core::runtime()?;
+    // Distinct taps can share a token or download URL: finish the downloads
+    // that would write the same cache path before starting the next one.
+    let mut failed = false;
+    while !jobs.is_empty() {
+        let mut batch: Vec<fetch::FetchJob> = Vec::new();
+        let mut rest = Vec::new();
+        for job in jobs {
+            if batch
+                .iter()
+                .any(|other| other.token == job.token || other.url == job.url)
+            {
+                rest.push(job);
+            } else {
+                batch.push(job);
+            }
+        }
+        jobs = rest;
+        let results = runtime.block_on(fetch::fetch_all(
+            &config,
+            batch,
+            |job, result| match result {
+                Ok(_) if options.quiet => {}
+                Ok(file) => {
+                    if !file.from_cache {
+                        ui::say(format_args!("Downloaded to: {}", file.path.display()));
+                    }
+                    ui::say(format_args!("SHA-256: {}", file.sha256));
+                }
+                Err(error) => ui::error(&format!("{}: {error:#}", job.token)),
+            },
+        ))?;
+        failed |= results.iter().any(Result::is_err);
+    }
+    Ok(u8::from(failed))
+}
+
 /// One cask to install, with its action and whether it was named.
 struct Planned {
     prepared: Prepared,
@@ -102,55 +235,23 @@ pub fn install(
         let mut seen: Vec<String> = Vec::new();
         let mut waiting: Vec<String> = Vec::new();
         while let Some((token, named)) = stack.pop() {
-            // A bare token of an installed tap cask means that tap's cask.
-            let token = if ferment_core::tap::split_full_name(&token).is_none()
-                && index.resolve_cask(&token).is_none()
-            {
-                state::installed_tap_full_name(&paths, &token).unwrap_or(token)
-            } else {
-                token
-            };
-            // `user/repo/token` comes from a tap's Ruby file, everything else from the API.
-            let source = if ferment_core::tap::split_full_name(&token).is_some() {
-                ferment_core::tap::load_cask_json(&config, &token, options.quiet)
-            } else {
-                match index.resolve_cask(&token) {
-                    Some(id) => index
-                        .cask_json(id)
-                        .map(|json| (index.cask_token(id).to_owned(), json)),
-                    None => {
-                        ui::error(&format!(
-                            "Cask '{token}' is unavailable: No Cask with this name exists. Search for it with `fm search --cask {token}`"
-                        ));
-                        code = 1;
-                        continue;
-                    }
-                }
-            };
-            let (canonical, json) = match source {
+            let (token, mut prepared) = match prepare(&config, index, &token, &cask_options) {
                 Ok(found) => found,
                 Err(error) => {
-                    ui::error(&format!("{token}: {error:#}"));
+                    ui::error(&format!("{error:#}"));
                     code = 1;
                     continue;
                 }
             };
+            let canonical = prepared.token.clone();
             if seen.contains(&canonical) {
                 continue;
             }
-            let mut prepared = match Prepared::new(&config, &canonical, &json, &cask_options) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    ui::error(&format!("{canonical}: {error:#}"));
-                    code = 1;
-                    continue;
-                }
-            };
             // Flight blocks run from the cask's Ruby file: the tap's file, or
             // homebrew/cask's source checked against the API's checksum.
             if prepared.has_ruby_blocks() {
-                let source = if ferment_core::tap::split_full_name(&token).is_some() {
-                    ferment_core::tap::cask_ruby_source(&config, &token)
+                let source = if tap::split_full_name(&token).is_some() {
+                    tap::cask_ruby_source(&config, &token)
                 } else {
                     index
                         .resolve_cask(&canonical)
