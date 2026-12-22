@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/ferment", "crates/ferment-core", "crates/ferment-rb", "crates/ferment-reloc"]
 
 [workspace.package]
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -31,9 +31,9 @@ unimplemented = "warn"
 anyhow = "1"
 aws-lc-rs = "1"
 base64 = "0.22"
-ferment-core = { path = "crates/ferment-core", version = "0.0.2" }
-ferment-rb = { path = "crates/ferment-rb", version = "0.0.2" }
-ferment-reloc = { path = "crates/ferment-reloc", version = "0.0.2" }
+ferment-core = { path = "crates/ferment-core", version = "0.0.3" }
+ferment-rb = { path = "crates/ferment-rb", version = "0.0.3" }
+ferment-reloc = { path = "crates/ferment-reloc", version = "0.0.3" }
 filetime = "0.2"
 bzip2 = "0.6"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
