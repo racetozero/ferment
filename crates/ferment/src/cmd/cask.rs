@@ -148,7 +148,9 @@ pub fn fetch_casks(ctx: &mut Ctx, tokens: &[String], force: bool) -> Result<u8> 
     }
     if force {
         for job in &jobs {
-            if let Some(cached) = fetch::find_cached(&config, &job.url) {
+            // A URL can have cached files under more than one name; brew's
+            // force reads none of them.
+            while let Some(cached) = fetch::find_cached(&config, &job.url) {
                 std::fs::remove_file(&cached).with_context(|| {
                     format!(
                         "remove the cached download {} for --force. Check that you can write to it, or delete it by hand",

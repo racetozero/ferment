@@ -353,6 +353,16 @@ fn fetch_cask_force_downloads_again() {
     assert!(!stdout(&cached).contains("Downloaded to:"));
     assert_eq!(served.load(Ordering::SeqCst), 1);
 
+    // A second cached name for the same URL must not satisfy --force.
+    let downloads = fixture.root.join("cache/downloads");
+    let cached = std::fs::read_dir(&downloads)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().ends_with("--Example.pkg"))
+        .unwrap();
+    let other = cached.to_string_lossy().replace("--Example.pkg", "--Old.pkg");
+    std::fs::copy(&cached, other).unwrap();
     let forced = fetch_casks(&fixture, &["--force", "app"]);
     assert!(forced.status.success(), "{}", stderr(&forced));
     assert!(
