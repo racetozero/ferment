@@ -295,6 +295,21 @@ pub fn install(
                             "Not upgrading {canonical}, the latest version is already installed"
                         ));
                         None
+                    } else if mode == Mode::Upgrade
+                        && prepared.record.auto_updates == Some(true)
+                        && !ferment_core::outdated::auto_updates_outdated(
+                            &prepared.record.raw_artifacts,
+                            &state::metadata_dir(&paths, &prepared.token),
+                            version,
+                            &current,
+                            true,
+                        )
+                    {
+                        // The app updated itself to `current` or newer.
+                        ui::warn(&format!(
+                            "Not upgrading {canonical}, no newer app version was detected. To install {current} anyway, run `fm reinstall --cask {canonical}`"
+                        ));
+                        None
                     } else if mode == Mode::Upgrade && state::is_pinned(&paths, &canonical) {
                         ui::warn(&format!(
                             "Not upgrading {canonical}, it is pinned. Unpin it with `fm unpin {canonical}`"

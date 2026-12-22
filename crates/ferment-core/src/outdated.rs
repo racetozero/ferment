@@ -8,14 +8,17 @@
 //! disabled formula is never outdated. A cask is outdated when its
 //! installed version differs from the index's, except for `version :latest`
 //! casks (only with `--greedy`, and ferment cannot compare download
-//! checksums offline, so they are never reported) and `auto_updates` casks
-//! (only with `--greedy`/`--greedy-auto-updates`, or when the single app's
-//! bundle version is older than the index's version).
+//! checksums offline, so they are never reported), `auto_updates` casks
+//! with one app (only when the app is older than the index's version, also
+//! with `--greedy`), and other `auto_updates` casks (only with
+//! `--greedy`/`--greedy-auto-updates`).
 
+use crate::cask::record::Artifact;
 use crate::index::{CaskId, FormulaId, Index, cask_flags, formula_flags};
 use crate::query::installed::{InstalledCask, Rack};
 use crate::version::{PkgVersion, Version};
 use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
 
 /// One outdated formula or cask, as `outdated --json=v2` prints it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,16 +96,26 @@ pub struct Greedy {
     pub auto_updates: bool,
 }
 
-/// `CFBundleShortVersionString` and `CFBundleVersion` of an app bundle whose
-/// `Info.plist` is XML. Binary property lists give `None`.
-fn bundle_versions(app: &std::path::Path) -> Option<(Option<String>, Option<String>)> {
+/// What an app bundle reports: `CFBundleShortVersionString` and
+/// `CFBundleVersion`. The cask receipt records the same pair at install.
+pub type AppVersions = (Option<String>, Option<String>);
+
+/// The versions in an app bundle's `Info.plist`, or `None` when it cannot
+/// be read.
+pub fn bundle_versions(app: &Path) -> Option<AppVersions> {
+    let present = |value: String| (!value.is_empty()).then_some(value);
+    if cfg!(target_os = "macos") {
+        // plutil also reads binary property lists.
+        let (short, long) = crate::cask::artifacts::bundle_versions(app)?;
+        return Some((present(short), present(long)));
+    }
     let text = std::fs::read_to_string(app.join("Contents/Info.plist")).ok()?;
     let value = |key: &str| {
         let at = text.find(&format!("<key>{key}</key>"))?;
         let rest = &text[at..];
         let start = rest.find("<string>")? + "<string>".len();
         let end = rest[start..].find("</string>")? + start;
-        Some(rest[start..end].trim().to_owned())
+        present(rest[start..end].trim().to_owned())
     };
     Some((
         value("CFBundleShortVersionString"),
@@ -110,49 +123,251 @@ fn bundle_versions(app: &std::path::Path) -> Option<(Option<String>, Option<Stri
     ))
 }
 
-/// Whether a single-app `auto_updates` cask's app is older than the index's
-/// version (a simplified `auto_updates_bundle_outdated?`).
-fn app_behind(index: &Index, id: CaskId, current: &str) -> bool {
-    let Ok(record) = index.cask_record(id) else {
-        return false;
+/// The bundle of a cask's only `app` artifact, or `None` with no app or
+/// more than one (brew's `artifacts.one?(Artifact::App)`).
+pub fn single_app(artifacts: &[Artifact], appdir: &Path) -> Option<PathBuf> {
+    let mut apps = artifacts.iter().filter(|artifact| artifact.key == "app");
+    let (Some(app), None) = (apps.next(), apps.next()) else {
+        return None;
     };
-    let apps: Vec<&str> = record
-        .raw_artifacts
+    let source = app.source().ok()?;
+    let name = app
+        .target()
+        .unwrap_or_else(|| source.rsplit('/').next().unwrap_or(source));
+    Some(appdir.join(name))
+}
+
+/// brew's `Cask#outdated_version` for an `auto_updates` cask whose installed
+/// version differs from `current`. A cask with exactly one app is outdated
+/// only when that app is older than `current`, also with `--greedy`, so an
+/// app that updated itself is not reinstalled. Other `auto_updates` casks
+/// are outdated only with `--greedy`/`--greedy-auto-updates`. `metadata` is
+/// the cask's `Caskroom/<token>/.metadata` directory.
+pub fn auto_updates_outdated(
+    raw_artifacts: &[serde_json::Value],
+    metadata: &Path,
+    installed: &str,
+    current: &str,
+    greedy: bool,
+) -> bool {
+    let apps = raw_artifacts
         .iter()
         .filter(|artifact| artifact.get(0).and_then(|key| key.as_str()) == Some(":app"))
-        .filter_map(|artifact| {
-            artifact
-                .get(1)
-                .and_then(|args| args.get(0))
-                .and_then(|name| name.as_str())
-        })
-        .collect();
-    let [app] = apps.as_slice() else { return false };
-    let app_name = app.rsplit('/').next().unwrap_or(app);
-    let appdir = crate::cask::appdir();
-    let Some((short, long)) = bundle_versions(&std::path::Path::new(&appdir).join(app_name)) else {
+        .count();
+    if apps != 1 || current == "latest" {
+        return greedy;
+    }
+    (greedy || std::env::var_os("HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS").is_none())
+        && app_outdated(metadata, installed, current)
+}
+
+/// Whether the installed app of a single-app cask is older than `current`
+/// (brew's `auto_updates_bundle_outdated?`). An app that cannot be read is
+/// not outdated, as in brew.
+pub fn app_outdated(metadata: &Path, installed: &str, current: &str) -> bool {
+    let Some(receipt) = crate::cask::state::read_json(&metadata.join("INSTALL_RECEIPT.json"))
+    else {
         return false;
     };
-    let versions: Vec<String> = [short.clone(), long.clone()]
-        .into_iter()
-        .flatten()
+    let Some(artifacts) = crate::cask::state::receipt_artifacts(&receipt) else {
+        return false;
+    };
+    let appdir = crate::cask::state::read_json(&metadata.join("config.json"))
+        .map(|value| crate::cask::CaskConfig::from_json(&value))
+        .unwrap_or_else(|| crate::cask::CaskConfig::defaults(&crate::cask::home()))
+        .dir("appdir");
+    let Some(app) = single_app(&artifacts, &appdir).and_then(|app| bundle_versions(&app)) else {
+        return false;
+    };
+    let field = |key: &str| {
+        receipt
+            .pointer(&format!("/source/{key}"))
+            .and_then(|value| value.as_str())
+            .map(str::to_owned)
+    };
+    let recorded = (field("bundle_short_version"), field("bundle_version"));
+    bundle_outdated(installed, current, &app, &recorded)
+}
+
+/// Dot-separated numbers such as 4.1.4, the only versions brew orders by
+/// their parts.
+fn is_plain(text: &str) -> bool {
+    text.split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// brew's `compare_version_strings`: only versions with the same number of
+/// dot-separated parts are compared.
+fn compare_strings(first: Option<&str>, second: &str) -> Option<Ordering> {
+    let first = first.filter(|first| !first.trim().is_empty())?;
+    if second.trim().is_empty() || first.split('.').count() != second.split('.').count() {
+        return None;
+    }
+    Some(Version::new(first).compare(&Version::new(second)))
+}
+
+fn less(first: &str, second: &str) -> bool {
+    Version::new(first).compare(&Version::new(second)) == Ordering::Less
+}
+
+/// brew's `recorded_version_outdated?`: the installed version against
+/// `current`; for `short,build` versions the short versions first, then the
+/// builds.
+fn recorded_outdated(installed: &str, current: &str) -> bool {
+    let mut recorded = installed.split(',');
+    let (short, build) = (recorded.next().unwrap_or(""), recorded.next().unwrap_or(""));
+    let mut tap = current.split(',');
+    let tap_short = tap.next().unwrap_or("");
+    let tap_builds: Vec<&str> = tap.collect();
+    if [short, build, tap_short]
+        .iter()
+        .any(|part| part.trim().is_empty())
+        || tap_builds.is_empty()
+    {
+        return less(installed, current);
+    }
+    match Version::new(short).compare(&Version::new(tap_short)) {
+        Ordering::Equal => tap_builds.iter().all(|tap_build| less(build, tap_build)),
+        order => order == Ordering::Less,
+    }
+}
+
+/// brew's `auto_updates_bundle_outdated?` once the app's versions are read:
+/// whether an app that reports `app` is older than the cask version
+/// `current`. `recorded` holds what the app reported at install; it tells an
+/// app that kept the cask's version scheme from one that updated itself.
+pub fn bundle_outdated(
+    installed: &str,
+    current: &str,
+    app: &AppVersions,
+    recorded: &AppVersions,
+) -> bool {
+    // brew ignores the placeholder versions "0" and "0.0".
+    let short = app.0.as_deref().filter(|v| !["0", "0.0"].contains(v));
+    let raw_build = app.1.as_deref().filter(|v| !["0", "0.0"].contains(v));
+    let reported: Vec<&str> = [short, raw_build].into_iter().flatten().collect();
+    if reported.is_empty() {
+        return false;
+    }
+    let mut exact: Vec<String> = reported.iter().map(|value| (*value).to_owned()).collect();
+    exact.push(reported.join(","));
+    exact.push(reported.join("-"));
+    let tap_versions: Vec<&str> = current.split(',').collect();
+    let tap_builds = &tap_versions[1..];
+    let mut build = raw_build;
+    if !tap_builds.is_empty() && tap_builds.iter().all(|tap_build| is_plain(tap_build)) {
+        // JetBrains apps prefix the numeric build with a product code (PS-263.1).
+        build = raw_build.map(|raw| {
+            raw.split_once('-')
+                .filter(|(code, rest)| {
+                    !code.is_empty()
+                        && code.bytes().all(|byte| byte.is_ascii_uppercase())
+                        && is_plain(rest)
+                })
+                .map_or(raw, |(_, rest)| rest)
+        });
+        if tap_builds.len() == 1 {
+            exact.push(
+                [short, build]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+    }
+    if exact.iter().any(|version| version == current) {
+        return false;
+    }
+    let tap_short = tap_versions
+        .first()
+        .copied()
+        .filter(|short| !short.trim().is_empty())
+        .unwrap_or(current);
+    let short_comparison = compare_strings(short, tap_short);
+    if !tap_builds.is_empty() && short_comparison == Some(Ordering::Equal) {
+        let comparisons: Vec<Option<Ordering>> = tap_builds
+            .iter()
+            .map(|tap_build| compare_strings(build, tap_build))
+            .collect();
+        if comparisons
+            .iter()
+            .any(|order| matches!(order, Some(Ordering::Equal | Ordering::Greater)))
+        {
+            return false;
+        }
+        if comparisons
+            .iter()
+            .all(|order| *order == Some(Ordering::Less))
+        {
+            return true;
+        }
+    }
+    // An app that still reports the versions recorded at install, or the
+    // recorded short version and build, keeps the cask's version scheme.
+    let mut recorded_parts = installed.split(',');
+    let recorded_short = recorded_parts.next();
+    let recorded_build_matches = recorded_parts.next().is_some_and(|recorded_build| {
+        recorded_short == short
+            && (raw_build == Some(recorded_build) || build == Some(recorded_build))
+    });
+    if recorded == app || recorded_build_matches {
+        return recorded_outdated(installed, current);
+    }
+    // Some apps split a cask version like 2.61-2057 across the two fields.
+    if let (Some(short), Some(build)) = (short, build) {
+        let combined = format!("{short}-{build}");
+        let comparisons: Vec<Ordering> = tap_versions
+            .iter()
+            .filter_map(|candidate| compare_strings(Some(&combined), candidate))
+            .collect();
+        if comparisons.contains(&Ordering::Equal)
+            || (!comparisons.is_empty() && !comparisons.contains(&Ordering::Less))
+            || (comparisons.is_empty()
+                && short == tap_short.rsplit_once('-').map_or("", |(head, _)| head))
+        {
+            return false;
+        }
+    }
+    if compare_strings(build, tap_short) == Some(Ordering::Equal) {
+        return false;
+    }
+    if let Some(order) = short_comparison {
+        return order == Ordering::Less;
+    }
+    if tap_versions.len() == 1 && short == Some(installed) {
+        return less(installed, tap_short);
+    }
+    let build_comparisons: Vec<Ordering> = tap_versions
+        .iter()
+        .filter_map(|candidate| compare_strings(build, candidate))
         .collect();
-    if versions.is_empty() {
+    if build_comparisons.contains(&Ordering::Equal) {
         return false;
     }
-    let exact = [
-        versions.clone(),
-        vec![versions.join(","), versions.join("-")],
-    ]
-    .concat();
-    if exact.iter().any(|candidate| candidate == current) {
-        return false;
+    let short_segments: Vec<&str> = short.map_or_else(Vec::new, |short| short.split('.').collect());
+    let tap_segments: Vec<&str> = tap_short.split('.').collect();
+    // A single number may identify the build; prefer a comparable build then.
+    if build_comparisons.is_empty() || (short_segments.len() > 1 && tap_segments.len() > 1) {
+        let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        for (part, tap) in short_segments.iter().zip(&tap_segments) {
+            if !digits(part) || !digits(tap) {
+                break;
+            }
+            // Integer order without overflow: fewer digits is smaller.
+            let (part, tap) = (part.trim_start_matches('0'), tap.trim_start_matches('0'));
+            match (part.len(), part).cmp(&(tap.len(), tap)) {
+                Ordering::Greater => return false,
+                Ordering::Less => {
+                    return build_comparisons
+                        .iter()
+                        .all(|order| *order == Ordering::Less);
+                }
+                Ordering::Equal => {}
+            }
+        }
     }
-    let tap_short = current.split(',').next().unwrap_or(current);
-    match short {
-        Some(short) => Version::new(&short).compare(&Version::new(tap_short)) == Ordering::Less,
-        None => false,
-    }
+    build_comparisons.contains(&Ordering::Less)
 }
 
 /// The outdated entry of an installed cask, or `None` when current.
@@ -170,12 +385,24 @@ pub fn cask(
     if installed.version == current {
         return None;
     }
-    let auto_updates = flags & cask_flags::AUTO_UPDATES != 0;
-    let outdated = if !auto_updates || greedy.all || greedy.auto_updates {
-        true
-    } else {
-        std::env::var_os("HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS").is_none()
-            && app_behind(index, id, current)
+    let outdated = flags & cask_flags::AUTO_UPDATES == 0 || {
+        let raw_artifacts = index
+            .cask_record(id)
+            .map(|record| record.raw_artifacts)
+            .unwrap_or_default();
+        // `.metadata/<version>/<timestamp>` → `.metadata`
+        let metadata = installed
+            .metadata_dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(&installed.metadata_dir);
+        auto_updates_outdated(
+            &raw_artifacts,
+            metadata,
+            &installed.version,
+            current,
+            greedy.all || greedy.auto_updates,
+        )
     };
     outdated.then(|| Outdated {
         name: installed.token.clone(),
@@ -307,5 +534,77 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    /// The cases of brew's `cask_spec.rb` ("outdated auto-updating versioned
+    /// casks with bundle metadata"): installed (receipt) version, cask
+    /// version, the app's short version and build, the versions recorded at
+    /// install, and whether brew calls the cask outdated.
+    #[test]
+    fn bundle_rules_match_brew() {
+        // (installed, cask version, app short, app build, recorded short,
+        // recorded build, outdated); "" is a version the app did not report.
+        #[rustfmt::skip]
+        let cases: &[(&str, &str, &str, &str, &str, &str, bool)] = &[
+            ("2.57", "2.61", "2.57", "2057", "", "", true),
+            ("2.57", "2.61,3000", "2.61", "2061", "", "", true),
+            ("2.57", "2.61,3000,2057", "2.61", "2057", "", "", false),
+            ("2.57", "2.61", "2.62", "2057", "", "", false),
+            ("2.57", "2026.3.0.1,263.7307.352", "2026.3.0.1", "PS-263.7307.351", "", "", true),
+            ("2.57", "2026.3.0.1,263.7307.352", "2026.3.0.1", "PS-263.7307.352", "", "", false),
+            ("2.57", "2026.3.0.1,263.7307.352", "2026.3.0.1", "PS-263.7307.353", "", "", false),
+            ("2.57", "2.61", "2.61", "2057", "", "", false),
+            ("2.57", "2057", "2.61", "2057", "", "", false),
+            ("2.57-2056", "2.61-2057", "2.61", "2057", "", "", false),
+            ("3.6.3-931da4a1", "3.6.4-28955b81", "3.6.4", "3.6.4", "", "", false),
+            ("2.57-2056", "2.61-2057", "2.61", "2058", "", "", false),
+            ("2.57-2056", "2.61-2057", "2.61", "2056", "", "", true),
+            ("2.57", "2.61,2057", "2057", "3000", "", "", false),
+            ("2.57", "2.61,2056,2055", "2.61", "2057", "", "", false),
+            // The app's metadata cannot be read.
+            ("2.57", "2.61", "", "", "", "", false),
+            ("2.57", "2.61,3000", "", "2057", "", "", true),
+            ("2025.816.0", "2026.406.0", "", "0.0", "", "", false),
+            ("2.3", "2.4.5", "2.4", "200", "", "", false),
+            ("7.1.4", "7.3", "7.2.1", "7224", "", "", true),
+            ("800", "820", "2026.5.1", "810", "", "", true),
+            ("2026.3", "2026.4", "7.2.1", "2026.5", "", "", false),
+            ("158.0", "158.0.1", "158.0", "15826.10.13", "", "", true),
+            ("156.0.1", "157.0", "156.0.1", "15626.9.20", "", "", true),
+            ("158.0", "158.0.1", "159.0", "42.1.0", "", "", false),
+            ("1.0", "1.0.1,3000", "1.0", "3000", "", "", false),
+            ("158.0.1", "158.0", "158.0.1", "15826.10.20", "", "", false),
+            ("2.61,2057", "2.61,2058", "2.61", "2057", "", "", true),
+            ("3.0,9809", "3.0.1,9900", "3.0", "9809", "", "", true),
+            ("3.0.1,9900", "3.0,9809", "3.0.1", "9900", "", "", false),
+            ("3.0,9809", "3.0.0,9900", "3.0", "9809", "", "", true),
+            ("3.0,9809", "3.0.0,9900,9809", "3.0", "9809", "", "", false),
+            ("2.61,2057.0", "2.61,2058", "2.61", "2057.0", "", "", true),
+            ("2.61,2057.0", "2.61,2058,2057.0", "2.61", "2057.0", "", "", false),
+            ("2.61,2057.0", "2.61,2058,2056.0", "2.61", "2057.0", "", "", false),
+            ("2.61,2057", "2.61,2056", "2.61", "2057", "", "", false),
+            ("2.61,PS-2057.0", "2.61,2058", "2.61", "PS-2057.0", "", "", true),
+            ("2.61,2057.0", "2.61,2058", "2.61", "PS-2057.0", "", "", true),
+            ("2.61,2056", "2.61,2058", "2.61", "2057", "", "", true),
+            // Brave reports 158.1.100.59 for its cask version 1.100.59.0,200.59.
+            ("1.100.59.0,200.59", "1.100.62.0,200.62", "158.1.100.59", "200.59", "158.1.100.59", "200.59", true),
+            ("1.100.59.0,200.59", "1.100.62.0,200.62", "158.1.100.65", "200.65", "158.1.100.59", "200.59", false),
+            // An app whose own scheme differs from the cask's is still behind
+            // while it reports what it reported at install.
+            ("12.1", "12.2", "2024.5", "100", "2024.5", "100", true),
+        ];
+        let given = |value: &str| (!value.is_empty()).then(|| value.to_owned());
+        for &(installed, current, short, build, recorded_short, recorded_build, expected) in cases {
+            assert_eq!(
+                bundle_outdated(
+                    installed,
+                    current,
+                    &(given(short), given(build)),
+                    &(given(recorded_short), given(recorded_build)),
+                ),
+                expected,
+                "installed {installed}, cask {current}, app {short:?}/{build:?}"
+            );
+        }
     }
 }

@@ -23,7 +23,13 @@ const PAYLOAD: &str = r#"{"metadata":{"homebrew_version":"7.0.0","bottle_tag":"a
   "stable_url_args":["https://lonely.example/l-0.1.tar.gz"],"ruby_source_checksum":"cc"}},
 "casks":{"app":{"names":["App"],"desc":"An app","homepage":"https://app.example","version":"2.0",
   "url_args":["https://app.example/App-2.0.dmg"],"sha256":"bb","raw_artifacts":[[":app",["App.app"]]],
-  "ruby_source_path":"Casks/a/app.rb","ruby_source_checksum":{":sha256":"aa"}}},
+  "ruby_source_path":"Casks/a/app.rb","ruby_source_checksum":{":sha256":"aa"}},
+"selfupd":{"names":["Selfupd"],"version":"3.0","auto_updates":true,"url_args":["https://s.example/S-3.0.zip"],
+  "sha256":"bb","raw_artifacts":[[":app",["Selfupd.app"]]]},
+"helper":{"names":["Helper"],"version":"3.0","auto_updates":true,"url_args":["https://h.example/H-3.0.zip"],
+  "sha256":"bb","raw_artifacts":[[":app",["Helper.app"]],[":pkg",["Helper.pkg"]]]},
+"pkgonly":{"names":["Pkgonly"],"version":"3.0","auto_updates":true,"url_args":["https://p.example/P-3.0.pkg"],
+  "sha256":"bb","raw_artifacts":[[":pkg",["P.pkg"]]]}},
 "formula_aliases":{"foo-alias":"foo"},"formula_renames":{},"cask_renames":{},"formula_tap_migrations":{},"cask_tap_migrations":{}}"#;
 
 struct Fixture {
@@ -122,8 +128,45 @@ impl Fixture {
         std::fs::create_dir_all(caskroom.join(version)).unwrap();
     }
 
+    /// Install an `auto_updates` cask whose receipt lists `artifacts` and
+    /// whose app `app` (in the cask's appdir) reports `short`.
+    fn app_cask(
+        &self,
+        token: &str,
+        version: &str,
+        artifacts: serde_json::Value,
+        app: &str,
+        short: &str,
+    ) {
+        self.cask(token, version);
+        let metadata = self.prefix().join("Caskroom").join(token).join(".metadata");
+        let receipt = serde_json::json!({
+            "uninstall_artifacts": artifacts,
+            "source": {"tap": "homebrew/cask", "version": version},
+        });
+        std::fs::write(metadata.join("INSTALL_RECEIPT.json"), receipt.to_string()).unwrap();
+        let appdir = self.root.join("Applications");
+        let config = serde_json::json!({"explicit": {"appdir": appdir}});
+        std::fs::write(metadata.join("config.json"), config.to_string()).unwrap();
+        let contents = appdir.join(app).join("Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        std::fs::write(
+            contents.join("Info.plist"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+                 <key>CFBundleShortVersionString</key><string>{short}</string>\
+                 </dict></plist>\n"
+            ),
+        )
+        .unwrap();
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         self.command().args(args).output().unwrap()
+    }
+
+    fn run_env(&self, args: &[&str], name: &str, value: &str) -> Output {
+        self.command().args(args).env(name, value).output().unwrap()
     }
 
     fn command(&self) -> Command {
@@ -490,6 +533,82 @@ fn outdated_reports_older_kegs_and_exits_one_for_named_hits() {
     assert_eq!(
         stdout(&fixture.run(&["list", "--pinned", "--versions"])),
         "foo 1.1\n"
+    );
+}
+
+/// brew's `Cask#outdated_version` for `auto_updates` casks: a cask with one
+/// app is outdated only while that app is behind, also with `--greedy`;
+/// other `auto_updates` casks only with `--greedy`.
+#[test]
+fn auto_updates_casks_follow_the_app_version() {
+    let fixture = Fixture::new();
+    // The app updated itself to the cask's version 3.0.
+    fixture.app_cask(
+        "selfupd",
+        "2.0",
+        serde_json::json!([{"app": ["Selfupd.app"]}]),
+        "Selfupd.app",
+        "3.0",
+    );
+    // An app with a pkg is still checked (brew counts only the apps).
+    fixture.app_cask(
+        "helper",
+        "2.0",
+        serde_json::json!([{"app": ["Helper.app"]}, {"pkg": ["Helper.pkg"]}]),
+        "Helper.app",
+        "2.0",
+    );
+    fixture.cask("pkgonly", "2.0");
+    std::fs::create_dir_all(fixture.prefix().join("var/homebrew/pinned_casks")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../../Caskroom/helper/2.0",
+        fixture.prefix().join("var/homebrew/pinned_casks/helper"),
+    )
+    .unwrap();
+    let outdated = |output: Output| -> Vec<(String, bool)> {
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json["casks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cask| {
+                (
+                    cask["name"].as_str().unwrap().to_owned(),
+                    cask["pinned"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let helper = ("helper".to_owned(), true);
+    let pkgonly = ("pkgonly".to_owned(), false);
+    let plain = ["outdated", "--cask", "--json=v2"];
+    let greedy = ["outdated", "--cask", "--json=v2", "--greedy"];
+    assert_eq!(outdated(fixture.run(&plain)), std::slice::from_ref(&helper));
+    assert_eq!(
+        outdated(fixture.run(&greedy)),
+        [helper.clone(), pkgonly.clone()]
+    );
+    let opt_out = "HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS";
+    assert!(outdated(fixture.run_env(&plain, opt_out, "1")).is_empty());
+    assert_eq!(
+        outdated(fixture.run_env(&greedy, opt_out, "1")),
+        [helper, pkgonly]
+    );
+    // `fm upgrade` uses the same rule, and leaves out the pinned cask.
+    let upgrade = fixture.run(&["upgrade", "--cask", "--greedy", "--dry-run"]);
+    assert!(
+        stdout(&upgrade).ends_with("pkgonly 2.0 -> 3.0\n"),
+        "{}",
+        stdout(&upgrade)
+    );
+    assert!(!stdout(&upgrade).contains("selfupd"));
+    let named = fixture.run(&["upgrade", "--cask", "selfupd"]);
+    assert!(
+        stderr(&named).contains(
+            "Not upgrading selfupd, no newer app version was detected. To install 3.0 anyway, run `fm reinstall --cask selfupd`"
+        ),
+        "{}",
+        stderr(&named)
     );
 }
 

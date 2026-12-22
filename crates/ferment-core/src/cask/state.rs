@@ -168,6 +168,9 @@ pub struct ReceiptInput<'a> {
     /// `(token, version)` of cask dependencies, and formula dependency names.
     pub cask_dependencies: &'a [(String, String)],
     pub formula_dependencies: &'a [(String, String)],
+    /// What a single-app `auto_updates` cask's app reported at install
+    /// (`source.bundle_short_version`, `source.bundle_version`).
+    pub app_versions: crate::outdated::AppVersions,
 }
 
 /// Build the receipt with brew's key order (`Cask::Tab#to_json`).
@@ -194,6 +197,20 @@ pub fn build_receipt(input: &ReceiptInput<'_>) -> Value {
     let os_version = input
         .macos_version
         .map(|(major, minor)| format!("macOS {major}.{minor}"));
+    let mut source = json!({
+        "tap": input.tap,
+        "tap_git_head": input.tap_git_head,
+        "version": input.version,
+        "path": input.source_path.to_string_lossy(),
+    });
+    for (key, value) in [
+        ("bundle_short_version", &input.app_versions.0),
+        ("bundle_version", &input.app_versions.1),
+    ] {
+        if let Some(value) = value {
+            source[key] = json!(value);
+        }
+    }
     json!({
         "homebrew_version": input.homebrew_version,
         "loaded_from_api": true,
@@ -202,12 +219,7 @@ pub fn build_receipt(input: &ReceiptInput<'_>) -> Value {
         "installed_on_request": input.installed_on_request,
         "time": time,
         "runtime_dependencies": dependencies,
-        "source": {
-            "tap": input.tap,
-            "tap_git_head": input.tap_git_head,
-            "version": input.version,
-            "path": input.source_path.to_string_lossy(),
-        },
+        "source": source,
         "arch": input.arch,
         "uninstall_artifacts": uninstall,
         "built_on": {
@@ -356,6 +368,7 @@ mod tests {
             artifacts: &artifacts,
             cask_dependencies: &[],
             formula_dependencies: &[],
+            app_versions: (Some("2.43.0".into()), None),
         });
         let keys: Vec<&String> = receipt.as_object().unwrap().keys().collect();
         assert_eq!(
@@ -379,6 +392,9 @@ mod tests {
             json!([{"binary": ["op"]}, {"zap": [{"trash": "~/.config/op"}]}])
         );
         assert_eq!(receipt["runtime_dependencies"], json!({}));
+        // An app version that was not reported is left out, as brew's `compact`.
+        assert_eq!(receipt["source"]["bundle_short_version"], "2.43.0");
+        assert!(receipt["source"].get("bundle_version").is_none());
         assert_eq!(receipt_artifacts(&receipt).unwrap().len(), 2);
     }
 }

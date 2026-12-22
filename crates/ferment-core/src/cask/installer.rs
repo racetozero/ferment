@@ -724,6 +724,21 @@ fn stage_and_install(
                 (dep, version)
             })
             .collect();
+        // brew's `Tab.create`: while the app reports these versions, the
+        // recorded cask version is the installed one. An adopted app keeps
+        // its own version, so nothing is recorded for it.
+        let app_versions = if env.auto_updates
+            && version != "latest"
+            && !done
+                .iter()
+                .any(|(artifact, adopted)| *adopted && artifact.key == "app")
+        {
+            crate::outdated::single_app(&prepared.artifacts, &prepared.config.dir("appdir"))
+                .and_then(|app| crate::outdated::bundle_versions(&app))
+                .unwrap_or_default()
+        } else {
+            (None, None)
+        };
         let receipt = state::build_receipt(&state::ReceiptInput {
             homebrew_version: &meta.homebrew_version,
             tap: prepared
@@ -740,6 +755,7 @@ fn stage_and_install(
             artifacts: &prepared.artifacts,
             cask_dependencies: &cask_dependencies,
             formula_dependencies: &formula_dependencies,
+            app_versions,
         });
         state::write_json(&metadata.join("INSTALL_RECEIPT.json"), &receipt, true)
     })();
@@ -917,32 +933,11 @@ pub struct OutdatedCask {
     pub install_name: String,
 }
 
-/// The app bundle version of a single-app cask, for `auto_updates` casks.
-fn bundle_version(config: &Config, token: &str) -> Option<String> {
-    let receipt = state::read_receipt(&config.paths, token)?;
-    let list = state::receipt_artifacts(&receipt)?;
-    let apps: Vec<&Artifact> = list
-        .iter()
-        .filter(|artifact| artifact.key == "app")
-        .collect();
-    let [app] = apps.as_slice() else { return None };
-    let saved = state::read_config(&config.paths, token)
-        .unwrap_or_else(|| CaskConfig::defaults(&super::home()));
-    let source = app.source().ok()?;
-    let name = app
-        .target()
-        .unwrap_or_else(|| source.rsplit('/').next().unwrap_or(source));
-    let bundle = saved.dir("appdir").join(name);
-    let (short, _) = artifacts::bundle_versions(&bundle)?;
-    (!short.is_empty()).then_some(short)
-}
-
 /// Installed casks that are outdated, with brew's rules: disabled casks
 /// never are; `version :latest` casks only with `--greedy`/`--greedy-latest`;
-/// `auto_updates` casks only with `--greedy`/`--greedy-auto-updates`, or when
-/// their single app bundle is older than the API version; others when the
-/// installed version differs from the API version. `tokens` limits the
-/// check (named casks are greedy, as in brew).
+/// `auto_updates` casks as [`crate::outdated::auto_updates_outdated`] says;
+/// others when the installed version differs from the API version. `tokens`
+/// limits the check (named casks are greedy, as in brew).
 pub fn outdated(
     config: &Config,
     index: &Index,
@@ -966,11 +961,12 @@ pub fn outdated(
             .or_else(|| index.cask_rename(&token).and_then(|new| index.cask_id(new)));
         // A cask from a third-party tap: its receipt names the tap, and the
         // tap's Ruby file gives the current version.
-        let (flags, current, install_name) = match id {
+        let (flags, current, install_name, tap_artifacts) = match id {
             Some(id) => (
                 index.cask_flags(id),
                 index.cask_version(id).to_owned(),
                 token.clone(),
+                Vec::new(),
             ),
             None => {
                 let Some(tap) = state::read_receipt(&config.paths, &token).and_then(|receipt| {
@@ -1008,7 +1004,12 @@ pub fn outdated(
                 {
                     flags |= cask_flags::DISABLED;
                 }
-                (flags, version, full)
+                let raw_artifacts = record
+                    .get("raw_artifacts")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                (flags, version, full, raw_artifacts)
             }
         };
         if flags & cask_flags::DISABLED != 0 || current.is_empty() {
@@ -1020,15 +1021,20 @@ pub fn outdated(
         } else if installed == current {
             false
         } else if flags & cask_flags::AUTO_UPDATES != 0 {
-            greedy_here
-                || greedy.auto_updates
-                || (std::env::var_os("HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS").is_none()
-                    && bundle_version(config, &token).is_some_and(|bundle| {
-                        let wanted = current.split(',').next().unwrap_or(&current);
-                        crate::version::Version::new(&bundle)
-                            .compare(&crate::version::Version::new(wanted))
-                            == std::cmp::Ordering::Less
-                    }))
+            let raw_artifacts = match id {
+                Some(id) => index
+                    .cask_record(id)
+                    .map(|record| record.raw_artifacts)
+                    .unwrap_or_default(),
+                None => tap_artifacts,
+            };
+            crate::outdated::auto_updates_outdated(
+                &raw_artifacts,
+                &state::metadata_dir(&config.paths, &token),
+                &installed,
+                &current,
+                greedy_here || greedy.auto_updates,
+            )
         } else {
             true
         };
