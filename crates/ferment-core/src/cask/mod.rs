@@ -9,6 +9,7 @@
 //! place that runs privileged or session-changing commands, and
 //! `installer` ties them together.
 
+mod approval;
 pub mod artifacts;
 pub mod container;
 pub mod directives;

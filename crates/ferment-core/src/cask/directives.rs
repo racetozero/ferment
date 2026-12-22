@@ -12,6 +12,9 @@ use super::system::{self, SysCommand};
 use crate::ui;
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::Value;
+use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 pub const ORDER: [&str; 11] = [
@@ -123,6 +126,7 @@ pub fn dispatch(
     deferred_pass: bool,
     quit: &mut Vec<String>,
 ) -> Result<()> {
+    let hosts = OnceCell::new();
     for directive in ORDER {
         for stanza in stanzas {
             if deferred(&stanza.key).contains(&directive) != deferred_pass {
@@ -141,7 +145,7 @@ pub fn dispatch(
             if directive == "quit" && env.options.no_quit {
                 continue;
             }
-            run_directive(env, directive, value, quit)?;
+            run_directive(env, directive, value, quit, &hosts)?;
         }
     }
     Ok(())
@@ -152,6 +156,7 @@ fn run_directive(
     directive: &str,
     value: &Value,
     quit: &mut Vec<String>,
+    hosts: &OnceCell<Option<Hosts>>,
 ) -> Result<()> {
     let dry_run = env.options.dry_run;
     match directive {
@@ -177,21 +182,57 @@ fn run_directive(
         }
         "quit" => {
             for id in strings(value) {
-                if !dry_run && !app_running(&id) {
+                if dry_run {
+                    ui::ohai(&format!("Quitting application '{id}'..."));
+                    system::run(&quit_command(&id), true, false)?;
+                    continue;
+                }
+                if !app_running(&id) {
+                    continue;
+                }
+                // The console belongs to root at the login window.
+                let user = rustix::process::geteuid().as_raw();
+                if user == 0
+                    || std::fs::metadata("/dev/console")
+                        .map(|meta| meta.uid())
+                        .ok()
+                        != Some(user)
+                {
+                    ui::warn(&format!(
+                        "Not logged into a GUI; skipping quitting application ID '{id}'."
+                    ));
+                    continue;
+                }
+                if !can_stop(hosts, &id, &[], "quitting") {
                     continue;
                 }
                 ui::ohai(&format!("Quitting application '{id}'..."));
-                system::run(&quit_command(&id), dry_run, false)?;
-                if dry_run {
-                    continue;
-                }
+                // As brew does: ask again until the app is gone. A quit can
+                // report an error while the app is already exiting, so only
+                // Launch Services decides whether it quit.
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while app_running(&id) && std::time::Instant::now() < deadline {
+                let mut error = String::new();
+                let quit_confirmed = loop {
+                    let ran = system::run(&quit_command(&id), false, false)?;
+                    if !ran.success {
+                        error = ran.stderr.trim().to_owned();
+                    }
+                    if running_state(&id) == Some(false) {
+                        break true;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break false;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(500));
-                }
-                if app_running(&id) {
+                };
+                if !quit_confirmed {
+                    let reason = if error.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({error})")
+                    };
                     ui::warn(&format!(
-                        "Application '{id}' did not quit. Enable Automation access for \"Terminal → System Events\" in \"System Settings → Privacy & Security → Automation\" if you haven't already."
+                        "Application '{id}' did not quit{reason}. Quit it yourself and run the command again, or enable Automation access for your terminal in \"System Settings → Privacy & Security → Automation\"."
                     ));
                 } else {
                     crate::ui::say(format_args!("Application '{id}' quit successfully."));
@@ -201,19 +242,42 @@ fn run_directive(
         }
         "signal" => {
             for (signal, id) in signal_pairs(value) {
-                let pids = if dry_run { Vec::new() } else { pids_for(&id)? };
                 if dry_run {
                     crate::ui::say(format_args!(
                         "Would send {signal} to the processes of application ID '{id}'"
                     ));
+                    continue;
                 }
+                let pids = pids_for(&id)?;
+                if pids.is_empty() || !can_stop(hosts, &id, &pids, "signalling") {
+                    continue;
+                }
+                let user = rustix::process::getuid().as_raw();
+                let mut sent = false;
                 for pid in pids {
+                    // Check the real UID just before each signal; brew skips
+                    // other users' processes without a warning.
+                    let owner =
+                        SysCommand::new("/bin/ps", &["-p", &pid.to_string(), "-o", "ruid="]);
+                    if pid <= 1
+                        || !system::run_checked(&owner, false, false)
+                            .is_ok_and(|ran| ran.stdout.trim().parse::<u32>() == Ok(user))
+                    {
+                        continue;
+                    }
                     ui::ohai(&format!("Signalling '{signal}' to application ID '{id}'"));
-                    system::run(
-                        &SysCommand::new("/bin/kill", &["-s", &signal, &pid.to_string()]),
-                        dry_run,
-                        false,
-                    )?;
+                    let command = SysCommand::new("/bin/kill", &["-s", &signal, &pid.to_string()]);
+                    let result = system::run(&command, false, false)?;
+                    if result.success {
+                        sent = true;
+                    } else {
+                        ui::warn(&format!(
+                            "Could not signal '{id}' (PID {pid}): {}",
+                            result.stderr.trim()
+                        ));
+                    }
+                }
+                if sent {
                     std::thread::sleep(std::time::Duration::from_secs(3));
                 }
             }
@@ -478,14 +542,21 @@ pub fn launchctl_commands(
     Ok(commands)
 }
 
-/// AppleScript that quits an app by bundle id.
+/// brew's quit script: exits 0 when the app quit, or was gone when asked.
+/// The bundle id is an argument, never part of the script.
+const QUIT_SCRIPT: &str = "'use strict';
+ObjC.import('stdlib');
+function run(argv) {
+  var app = Application(argv[0]);
+  try { app.quit(); } catch (err) { if (app.running()) { $.exit(1); } }
+  $.exit(0);
+}";
+
+/// `osascript` running [`QUIT_SCRIPT`] for one bundle id.
 pub fn quit_command(id: &str) -> SysCommand {
     SysCommand::new(
         "/usr/bin/osascript",
-        &[
-            "-e",
-            &format!("tell application id \"{}\" to quit", id.replace('"', "")),
-        ],
+        &["-l", "JavaScript", "-e", QUIT_SCRIPT, id],
     )
 }
 
@@ -504,11 +575,124 @@ pub fn login_item_command(name: &str) -> SysCommand {
 
 /// Whether an app with this bundle id is running (read-only `lsappinfo`).
 pub fn app_running(id: &str) -> bool {
-    std::process::Command::new("/usr/bin/lsappinfo")
+    running_state(id) == Some(true)
+}
+
+fn running_state(id: &str) -> Option<bool> {
+    let output = std::process::Command::new("/usr/bin/lsappinfo")
         .args(["find", &format!("bundleid={id}")])
         .stdin(std::process::Stdio::null())
         .output()
-        .is_ok_and(|output| !String::from_utf8_lossy(&output.stdout).trim().is_empty())
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| !output.stdout.trim_ascii().is_empty())
+}
+
+/// Follow parents through shell and login processes. Missing rows and
+/// cycles mean we cannot establish that it is safe to stop an app.
+fn ancestors(listing: &str, mut pid: u32) -> Option<Vec<u32>> {
+    let parents: HashMap<u32, u32> = listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+        })
+        .collect();
+    let mut pids = Vec::new();
+    while pid > 1 {
+        if pids.contains(&pid) {
+            return None;
+        }
+        pids.push(pid);
+        pid = *parents.get(&pid)?;
+    }
+    (pid == 1).then_some(pids)
+}
+
+struct Hosts {
+    pids: Vec<u32>,
+    bundles: Vec<String>,
+}
+
+impl Hosts {
+    fn read() -> Option<Self> {
+        let ps = system::run_checked(
+            &SysCommand::new("/bin/ps", &["-axo", "pid=,ppid="]),
+            false,
+            false,
+        )
+        .ok()?;
+        let pids = ancestors(&ps.stdout, std::process::id())?;
+        // One Launch Services query for the whole chain. Processes without
+        // an associated application produce no output.
+        let mut info = SysCommand::new("/usr/bin/lsappinfo", &[]);
+        for pid in &pids {
+            info.args
+                .extend(["info", "-only", "bundleid", "-app"].map(str::to_owned));
+            info.args.push(pid.to_string());
+        }
+        let listing = system::run_checked(&info, false, false).ok()?;
+        Self::from_listing(pids, &listing.stdout)
+    }
+
+    fn from_listing(pids: Vec<u32>, listing: &str) -> Option<Self> {
+        // Even with -only, lsappinfo can emit an ASN header and other
+        // fields for each application. Reject incomplete reports.
+        let reports = listing
+            .lines()
+            .filter(|line| line.contains(" ASN:"))
+            .count();
+        let mut found = 0;
+        let mut bundles = Vec::new();
+        for value in listing
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("bundleID="))
+        {
+            found += 1;
+            // Processes such as "Raycast Backend" have no bundle id; brew
+            // skips them too.
+            if value == "[ NULL ]" {
+                continue;
+            }
+            let id = value.strip_prefix('"')?.strip_suffix('"')?;
+            if id.is_empty() || id.contains('"') {
+                return None;
+            }
+            bundles.push(id.to_owned());
+        }
+        if (!listing.trim().is_empty() && found == 0) || reports > found {
+            return None;
+        }
+        Some(Self { pids, bundles })
+    }
+
+    fn contains(&self, id: &str, pids: &[u32]) -> bool {
+        self.bundles
+            .iter()
+            .any(|host| host.eq_ignore_ascii_case(id))
+            || pids.iter().any(|pid| self.pids.contains(pid))
+    }
+}
+
+/// Whether `fm` may quit or signal `id` (`action` is "quitting" or
+/// "signalling"): not when it runs inside that app, as brew's
+/// `hosting_brew?`, and not when that cannot be established.
+fn can_stop(hosts: &OnceCell<Option<Hosts>>, id: &str, pids: &[u32], action: &str) -> bool {
+    let Some(hosts) = hosts.get_or_init(Hosts::read) else {
+        ui::warn(&format!(
+            "Skipping {action} application '{id}': `ps` or `lsappinfo` could not tell which applications `fm` is running inside. Quit '{id}' yourself, then run the command again."
+        ));
+        return false;
+    };
+    if hosts.contains(id, pids) {
+        ui::warn(&format!(
+            "Skipping {action} application '{id}' as `fm` is running inside it."
+        ));
+        return false;
+    }
+    true
 }
 
 /// `signal:` values as `(signal, bundle id)` pairs; a flat list is paired up.
@@ -538,7 +722,7 @@ pub fn signal_pairs(value: &Value) -> Vec<(String, String)> {
 
 /// PIDs of launchd jobs for a bundle id (`application.<id>.<n>` rows).
 fn pids_for(id: &str) -> Result<Vec<u32>> {
-    let listed = system::run(&SysCommand::new("/bin/launchctl", &["list"]), false, false)?;
+    let listed = system::run_checked(&SysCommand::new("/bin/launchctl", &["list"]), false, false)?;
     Ok(launchctl_pids(&listed.stdout, id))
 }
 
@@ -777,8 +961,8 @@ mod tests {
     #[test]
     fn system_command_builders() {
         assert_eq!(
-            quit_command("org.mozilla.firefox").display(),
-            "/usr/bin/osascript -e 'tell application id \"org.mozilla.firefox\" to quit'"
+            quit_command("org.mozilla.firefox").args,
+            ["-l", "JavaScript", "-e", QUIT_SCRIPT, "org.mozilla.firefox"]
         );
         assert_eq!(
             login_item_command("AlDente").display(),
@@ -826,6 +1010,56 @@ mod tests {
 
     /// Files, symlinks (even broken ones) and directories are told apart as
     /// brew does; missing paths and paths the user cannot see are skipped.
+    #[test]
+    fn hosts_cover_nested_apps_and_signal_targets() {
+        let pids = ancestors("90 43\n 43   32\n32 9\n9 1\n99 1\n", 90).unwrap();
+        assert_eq!(pids, [90, 43, 32, 9]);
+        // `lsappinfo info -only bundleid` output, with a process that has no
+        // bundle id (as "Raycast Backend").
+        let listing = "[ NULL ]  ASN:0x0-0x1:\n  bundleID=\"org.example.Helper\" \n  bundle path=[ NULL ]\n\n\
+            [ NULL ]  ASN:0x0-0xa00a: \n    bundleID=[ NULL ] \n    bundle path=[ NULL ] \n\n\
+            [ NULL ]  ASN:0x0-0x2:\n  bundleID=\"org.example.Host\"\n  executable path=[ NULL ]\n";
+        let hosts = OnceCell::from(Hosts::from_listing(pids, listing));
+        assert!(hosts.get().unwrap().is_some());
+        assert!(!can_stop(&hosts, "org.example.host", &[], "quitting"));
+        assert!(!can_stop(&hosts, "org.example.Helper", &[99], "signalling"));
+        assert!(!can_stop(
+            &hosts,
+            "org.example.other",
+            &[99, 32],
+            "signalling"
+        ));
+        assert!(can_stop(
+            &hosts,
+            "org.example.HostExtra",
+            &[99],
+            "signalling"
+        ));
+    }
+
+    #[test]
+    fn unknown_processes_are_not_interrupted() {
+        assert!(ancestors("90 43\n43 90", 90).is_none());
+        assert!(ancestors("90 43", 90).is_none());
+        assert!(ancestors("90 0", 90).is_none());
+        assert!(Hosts::from_listing(vec![90], "").is_some()); // No GUI ancestors.
+        assert!(Hosts::from_listing(vec![90], "unexpected output").is_none());
+        assert!(Hosts::from_listing(vec![90], "bundleID=\"\"").is_none());
+        assert!(
+            Hosts::from_listing(
+                vec![90],
+                "A ASN:1\nbundleID=\"org.example.Helper\"\nB ASN:2"
+            )
+            .is_none()
+        );
+        assert!(!can_stop(
+            &OnceCell::from(None),
+            "org.example.App",
+            &[],
+            "quitting"
+        ));
+    }
+
     #[test]
     fn package_removal_order() {
         use std::os::unix::fs::PermissionsExt as _;

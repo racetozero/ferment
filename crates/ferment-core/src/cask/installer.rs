@@ -7,6 +7,7 @@
 //! rank order, write `config.json` and the receipt. Any failure removes what
 //! was installed and puts the old version back.
 
+use super::approval::Approvals;
 use super::artifacts::{self, Env};
 use super::fetch::{FetchJob, Fetched};
 use super::record::{self, Artifact, Placeholders};
@@ -288,6 +289,7 @@ struct Previous {
     staged_backup: PathBuf,
     metadata_backup: PathBuf,
     quit: Vec<String>,
+    approvals: Option<Approvals>,
     on_request: Option<bool>,
 }
 
@@ -365,16 +367,13 @@ fn set_aside(
     prepared: &Prepared,
     version: &str,
     options: &CaskOptions,
-    zap: bool,
+    action: Action,
     temp: &Path,
 ) -> Result<Previous> {
     let paths = &config.paths;
     let token = prepared.token.as_str();
     let receipt = state::read_receipt(paths, token);
-    let artifacts = receipt
-        .as_ref()
-        .and_then(state::receipt_artifacts)
-        .unwrap_or_else(|| prepared.artifacts.clone());
+    let recorded = receipt.as_ref().and_then(state::receipt_artifacts);
     let saved = state::read_config(paths, token).unwrap_or_else(|| prepared.config.clone());
     let staged = paths.caskroom.join(token).join(version);
     let env = Env {
@@ -390,6 +389,17 @@ fn set_aside(
         skip_missing: true,
         upgrading: true,
     };
+    // Only for a quarantined upgrade of apps the receipt lists, as brew.
+    let approvals =
+        if action == Action::Upgrade && options.quarantine && !options.adopt && !options.dry_run {
+            recorded
+                .as_deref()
+                .and_then(|list| Approvals::capture(&env, list))
+        } else {
+            None
+        };
+    let artifacts = recorded.unwrap_or_else(|| prepared.artifacts.clone());
+    let zap = options.zap && action == Action::Reinstall;
     let quit = match uninstall_phases(&env, &artifacts, zap) {
         Ok(quit) => quit,
         Err(error) => {
@@ -443,6 +453,7 @@ fn set_aside(
         staged_backup,
         metadata_backup,
         quit,
+        approvals,
         on_request,
     })
 }
@@ -545,7 +556,7 @@ pub fn install(
             prepared,
             &old,
             options,
-            options.zap && action == Action::Reinstall,
+            action,
             temp.path(),
         )?),
         None => None,
@@ -566,8 +577,11 @@ pub fn install(
             .unwrap_or(on_request),
     );
     match (result, previous) {
-        (Ok(()), previous) => {
+        (Ok(apps), previous) => {
             if let Some(previous) = previous {
+                if let Some(approvals) = previous.approvals {
+                    approvals.inherit(token, &apps);
+                }
                 if previous.version != version {
                     ui::ohai(&format!(
                         "Purging files for version {} of Cask {token}",
@@ -579,7 +593,7 @@ pub fn install(
                         let _ = crate::install::make_writable_and_remove(backup);
                     }
                 }
-                reopen(&previous.quit, options);
+                reopen(&previous.quit, &apps, options);
             }
             let verb = match action {
                 Action::Install => "installed",
@@ -629,7 +643,7 @@ fn stage_and_install(
     staged: &Path,
     temp: &Path,
     on_request: bool,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
     let paths = &config.paths;
     let token = prepared.token.as_str();
     let version = prepared.version();
@@ -744,13 +758,35 @@ fn stage_and_install(
         }
         return Err(error);
     }
-    Ok(())
+    Ok(done
+        .into_iter()
+        .filter(|(artifact, adopted)| artifact.key == "app" && !adopted)
+        .filter_map(|(artifact, _)| env.moved_target(artifact).ok())
+        .collect())
 }
 
+const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
 /// Reopen apps that were quit during an upgrade.
-fn reopen(ids: &[String], options: &CaskOptions) {
+fn reopen(ids: &[String], apps: &[PathBuf], options: &CaskOptions) {
     if ids.is_empty() {
         return;
+    }
+    // A bundle id can still point to the old copy, so register the new apps
+    // with Launch Services first, as brew does.
+    if Path::new(LSREGISTER).is_file() {
+        for app in apps
+            .iter()
+            .filter(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+        {
+            let command = system::SysCommand::new(LSREGISTER, &["-f"]).arg(app.to_string_lossy());
+            if let Err(error) = system::run_checked(&command, options.dry_run, false) {
+                ui::warn(&format!(
+                    "Could not register {} with Launch Services ({error:#}); open it from its folder instead.",
+                    app.display()
+                ));
+            }
+        }
     }
     let noun = if ids.len() == 1 {
         "application"
@@ -763,11 +799,13 @@ fn reopen(ids: &[String], options: &CaskOptions) {
     ));
     for id in ids {
         crate::ui::say(format_args!("{id}"));
-        let _ = system::run(
-            &system::SysCommand::new("/usr/bin/open", &["-b", id]),
-            options.dry_run,
-            false,
-        );
+        // Let Launch Services supply the user's environment.
+        let command = system::SysCommand::new("/usr/bin/env", &["-i", "/usr/bin/open", "-b", id]);
+        if let Err(error) = system::run_checked(&command, options.dry_run, false) {
+            ui::warn(&format!(
+                "Could not reopen {id} ({error:#}); open it yourself."
+            ));
+        }
     }
 }
 
