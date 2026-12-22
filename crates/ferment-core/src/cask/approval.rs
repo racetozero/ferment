@@ -101,11 +101,14 @@ fn identity(path: &Path, file: &File) -> Option<Identity> {
         r#"-R=anchor apple generic and identifier "{}" and certificate leaf[subject.OU] = "{}" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"#,
         signer.identifier, signer.team
     );
+    // `--strict=symlinks`, not `--strict`: full strict mode also rejects
+    // Finder info and resource forks, which macOS accepts and which apps
+    // such as Google Chrome carry, so their approval would never carry over.
     let checked = Command::new("/usr/bin/codesign")
         .args([
             "--verify",
             "--deep",
-            "--strict",
+            "--strict=symlinks",
             "--all-architectures",
             &policy,
         ])
