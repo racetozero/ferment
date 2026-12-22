@@ -297,8 +297,14 @@ pub fn install(
                             "Not upgrading {canonical}, the latest version is already installed"
                         ));
                         None
-                    } else if mode == Mode::Upgrade
-                        && prepared.record.auto_updates == Some(true)
+                    } else if mode == Mode::Install
+                        && std::env::var_os("HOMEBREW_NO_INSTALL_UPGRADE").is_some()
+                    {
+                        ui::warn(&format!(
+                            "{canonical} {version} is installed but outdated. Upgrade it with `fm upgrade --cask {canonical}`"
+                        ));
+                        None
+                    } else if prepared.record.auto_updates == Some(true)
                         && !ferment_core::outdated::auto_updates_outdated(
                             &prepared.record.raw_artifacts,
                             &state::metadata_dir(&paths, &prepared.token),
@@ -315,13 +321,6 @@ pub fn install(
                     } else if mode == Mode::Upgrade && state::is_pinned(&paths, &canonical) {
                         ui::warn(&format!(
                             "Not upgrading {canonical}, it is pinned. Unpin it with `fm unpin {canonical}`"
-                        ));
-                        None
-                    } else if mode == Mode::Install
-                        && std::env::var_os("HOMEBREW_NO_INSTALL_UPGRADE").is_some()
-                    {
-                        ui::warn(&format!(
-                            "{canonical} {version} is installed but outdated. Upgrade it with `fm upgrade --cask {canonical}`"
                         ));
                         None
                     } else {

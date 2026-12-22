@@ -29,7 +29,9 @@ const PAYLOAD: &str = r#"{"metadata":{"homebrew_version":"7.0.0","bottle_tag":"a
 "helper":{"names":["Helper"],"version":"3.0","auto_updates":true,"url_args":["https://h.example/H-3.0.zip"],
   "sha256":"bb","raw_artifacts":[[":app",["Helper.app"]],[":pkg",["Helper.pkg"]]]},
 "pkgonly":{"names":["Pkgonly"],"version":"3.0","auto_updates":true,"url_args":["https://p.example/P-3.0.pkg"],
-  "sha256":"bb","raw_artifacts":[[":pkg",["P.pkg"]]]}},
+  "sha256":"bb","raw_artifacts":[[":pkg",["P.pkg"]]]},
+"behind":{"names":["Behind"],"version":"3.0","auto_updates":true,"url_args":["https://b.example/B-3.0.zip"],
+  "sha256":"bb","raw_artifacts":[[":app",["Behind.app"]]]}},
 "formula_aliases":{"foo-alias":"foo"},"formula_renames":{},"cask_renames":{},"formula_tap_migrations":{},"cask_tap_migrations":{}}"#;
 
 struct Fixture {
@@ -361,7 +363,9 @@ fn fetch_cask_force_downloads_again() {
         .map(|entry| entry.path())
         .find(|path| path.to_string_lossy().ends_with("--Example.pkg"))
         .unwrap();
-    let other = cached.to_string_lossy().replace("--Example.pkg", "--Old.pkg");
+    let other = cached
+        .to_string_lossy()
+        .replace("--Example.pkg", "--Old.pkg");
     std::fs::copy(&cached, other).unwrap();
     let forced = fetch_casks(&fixture, &["--force", "app"]);
     assert!(forced.status.success(), "{}", stderr(&forced));
@@ -569,6 +573,14 @@ fn auto_updates_casks_follow_the_app_version() {
         "2.0",
     );
     fixture.cask("pkgonly", "2.0");
+    // Installed before brew wrote cask receipts: the record names the app.
+    fixture.app_cask("behind", "2.0", serde_json::json!([]), "Behind.app", "2.5");
+    std::fs::remove_file(
+        fixture
+            .prefix()
+            .join("Caskroom/behind/.metadata/INSTALL_RECEIPT.json"),
+    )
+    .unwrap();
     std::fs::create_dir_all(fixture.prefix().join("var/homebrew/pinned_casks")).unwrap();
     std::os::unix::fs::symlink(
         "../../../Caskroom/helper/2.0",
@@ -589,20 +601,24 @@ fn auto_updates_casks_follow_the_app_version() {
             })
             .collect()
     };
+    let behind = ("behind".to_owned(), false);
     let helper = ("helper".to_owned(), true);
     let pkgonly = ("pkgonly".to_owned(), false);
     let plain = ["outdated", "--cask", "--json=v2"];
     let greedy = ["outdated", "--cask", "--json=v2", "--greedy"];
-    assert_eq!(outdated(fixture.run(&plain)), std::slice::from_ref(&helper));
+    assert_eq!(
+        outdated(fixture.run(&plain)),
+        [behind.clone(), helper.clone()]
+    );
     assert_eq!(
         outdated(fixture.run(&greedy)),
-        [helper.clone(), pkgonly.clone()]
+        [behind.clone(), helper.clone(), pkgonly.clone()]
     );
     let opt_out = "HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS";
     assert!(outdated(fixture.run_env(&plain, opt_out, "1")).is_empty());
     assert_eq!(
         outdated(fixture.run_env(&greedy, opt_out, "1")),
-        [helper, pkgonly]
+        [behind, helper, pkgonly]
     );
     // `fm upgrade` uses the same rule, and leaves out the pinned cask.
     let upgrade = fixture.run(&["upgrade", "--cask", "--greedy", "--dry-run"]);
@@ -611,15 +627,25 @@ fn auto_updates_casks_follow_the_app_version() {
         "{}",
         stdout(&upgrade)
     );
+    assert!(stdout(&upgrade).contains("behind 2.0 -> 3.0\n"));
     assert!(!stdout(&upgrade).contains("selfupd"));
-    let named = fixture.run(&["upgrade", "--cask", "selfupd"]);
-    assert!(
-        stderr(&named).contains(
-            "Not upgrading selfupd, no newer app version was detected. To install 3.0 anyway, run `fm reinstall --cask selfupd`"
-        ),
-        "{}",
-        stderr(&named)
-    );
+    // `fm install` upgrades an installed cask, so it skips it the same way.
+    for command in ["upgrade", "install"] {
+        let named = fixture
+            .command()
+            .env("HOMEBREW_NO_SUDO", "1")
+            .args([command, "--cask", "--dry-run", "selfupd"])
+            .output()
+            .unwrap();
+        assert!(
+            stderr(&named).contains(
+                "Not upgrading selfupd, no newer app version was detected. To install 3.0 anyway, run `fm reinstall --cask selfupd`"
+            ),
+            "{command}: {}",
+            stderr(&named)
+        );
+        assert!(!stdout(&named).contains("selfupd"), "{}", stdout(&named));
+    }
 }
 
 #[test]

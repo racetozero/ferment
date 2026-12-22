@@ -104,23 +104,35 @@ pub type AppVersions = (Option<String>, Option<String>);
 /// be read.
 pub fn bundle_versions(app: &Path) -> Option<AppVersions> {
     let present = |value: String| (!value.is_empty()).then_some(value);
-    if cfg!(target_os = "macos") {
+    let (short, build) = if cfg!(target_os = "macos") {
         // plutil also reads binary property lists.
-        let (short, long) = crate::cask::artifacts::bundle_versions(app)?;
-        return Some((present(short), present(long)));
-    }
-    let text = std::fs::read_to_string(app.join("Contents/Info.plist")).ok()?;
-    let value = |key: &str| {
-        let at = text.find(&format!("<key>{key}</key>"))?;
-        let rest = &text[at..];
-        let start = rest.find("<string>")? + "<string>".len();
-        let end = rest[start..].find("</string>")? + start;
-        present(rest[start..end].trim().to_owned())
+        let (short, build) = crate::cask::artifacts::bundle_versions(app)?;
+        (present(short), present(build))
+    } else {
+        let text = std::fs::read_to_string(app.join("Contents/Info.plist")).ok()?;
+        let value = |key: &str| {
+            let at = text.find(&format!("<key>{key}</key>"))?;
+            let rest = &text[at..];
+            let start = rest.find("<string>")? + "<string>".len();
+            let end = rest[start..].find("</string>")? + start;
+            present(rest[start..end].trim().to_owned())
+        };
+        (
+            value("CFBundleShortVersionString"),
+            value("CFBundleVersion"),
+        )
     };
-    Some((
-        value("CFBundleShortVersionString"),
-        value("CFBundleVersion"),
-    ))
+    // brew's BundleVersion drops a trailing " (<build>)" from the short
+    // version: "1.2.1 (300)" with build "300" is "1.2.1".
+    let short = match (short, &build) {
+        (Some(short), Some(build)) => short
+            .strip_suffix(&format!("({build})"))
+            .map_or(Some(short.clone()), |rest| {
+                present(rest.trim_end().to_owned())
+            }),
+        (short, _) => short,
+    };
+    Some((short, build))
 }
 
 /// The bundle of a cask's only `app` artifact, or `None` with no app or
@@ -158,24 +170,38 @@ pub fn auto_updates_outdated(
         return greedy;
     }
     (greedy || std::env::var_os("HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS").is_none())
-        && app_outdated(metadata, installed, current)
+        && app_outdated(metadata, raw_artifacts, installed, current)
 }
 
 /// Whether the installed app of a single-app cask is older than `current`
 /// (brew's `auto_updates_bundle_outdated?`). An app that cannot be read is
-/// not outdated, as in brew.
-pub fn app_outdated(metadata: &Path, installed: &str, current: &str) -> bool {
-    let Some(receipt) = crate::cask::state::read_json(&metadata.join("INSTALL_RECEIPT.json"))
-    else {
-        return false;
-    };
-    let Some(artifacts) = crate::cask::state::receipt_artifacts(&receipt) else {
-        return false;
-    };
+/// not outdated, as in brew. `raw_artifacts` are the current record's.
+fn app_outdated(
+    metadata: &Path,
+    raw_artifacts: &[serde_json::Value],
+    installed: &str,
+    current: &str,
+) -> bool {
+    let receipt =
+        crate::cask::state::read_json(&metadata.join("INSTALL_RECEIPT.json")).unwrap_or_default();
     let appdir = crate::cask::state::read_json(&metadata.join("config.json"))
         .map(|value| crate::cask::CaskConfig::from_json(&value))
         .unwrap_or_else(|| crate::cask::CaskConfig::defaults(&crate::cask::home()))
         .dir("appdir");
+    // Casks installed before brew wrote cask receipts have none. brew reads
+    // the installed caskfile first; ferment's is empty, so use the record.
+    let artifacts = crate::cask::state::receipt_artifacts(&receipt).unwrap_or_else(|| {
+        let placeholders = crate::cask::record::Placeholders {
+            appdir: appdir.to_string_lossy().into_owned(),
+            prefix: String::new(),
+            cellar: String::new(),
+            home: crate::cask::home().to_string_lossy().into_owned(),
+        };
+        raw_artifacts
+            .iter()
+            .filter_map(|tuple| Artifact::from_api(tuple, &placeholders))
+            .collect()
+    });
     let Some(app) = single_app(&artifacts, &appdir).and_then(|app| bundle_versions(&app)) else {
         return false;
     };
@@ -416,6 +442,39 @@ pub fn cask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// brew's BundleVersion drops a trailing " (<build>)" from the short version.
+    #[test]
+    fn bundle_versions_drop_the_build_from_the_short_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = |short: &str, build: &str| {
+            let app = dir.path().join(format!("{short}-{build}.app"));
+            std::fs::create_dir_all(app.join("Contents")).unwrap();
+            std::fs::write(
+                app.join("Contents/Info.plist"),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+                     <key>CFBundleShortVersionString</key><string>{short}</string>\
+                     <key>CFBundleVersion</key><string>{build}</string></dict></plist>\n"
+                ),
+            )
+            .unwrap();
+            bundle_versions(&app).unwrap()
+        };
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(plist("1.2.1 (300)", "300"), (some("1.2.1"), some("300")));
+        assert_eq!(
+            plist("1.2.1 (299)", "300"),
+            (some("1.2.1 (299)"), some("300"))
+        );
+        assert_eq!(plist("(300)", "300"), (None, some("300")));
+        assert!(bundle_outdated(
+            "1.2.1,300",
+            "1.2.1,456",
+            &plist("1.2.1 (300)", "300"),
+            &(None, None)
+        ));
+    }
     use crate::config::{Arch, Os, Paths, Platform};
 
     const PAYLOAD: &str = r#"{"metadata":{"homebrew_version":"7.0.0","bottle_tag":"arm64_sequoia","generated_at":1},
