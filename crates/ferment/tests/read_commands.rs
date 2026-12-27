@@ -768,6 +768,33 @@ fn paths_and_shellenv() {
 }
 
 #[test]
+fn shellenv_does_not_duplicate_infopath() {
+    let fixture = Fixture::new();
+    let info = format!("{}/share/info", fixture.prefix().display());
+    let snippet = stdout(&fixture.run(&["shellenv", "sh"]));
+    // A login shell can reorder PATH and cause shellenv to emit the snippet again.
+    let twice = |initial: Option<&str>| {
+        let output = Command::new("/bin/sh")
+            .env_clear()
+            .envs(initial.map(|value| ("INFOPATH", value)))
+            .args([
+                "-euc",
+                &format!("{snippet}{snippet}printf '%s' \"$INFOPATH\""),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        stdout(&output)
+    };
+    assert_eq!(twice(None), format!("{info}:"));
+    assert_eq!(twice(Some(&info)), info);
+    let similar = format!("{info}-extra:/docs:");
+    assert_eq!(twice(Some(&similar)), format!("{info}:{similar}"));
+    let existing = format!("/docs:{info}:/more");
+    assert_eq!(twice(Some(&existing)), existing);
+}
+
+#[test]
 fn help_after_a_command_changes_nothing() {
     let fixture = Fixture::new();
     fixture.keg("lonely", "0.1", true, true, &[]);
