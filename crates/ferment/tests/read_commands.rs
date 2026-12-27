@@ -734,6 +734,37 @@ fn info_json_uses_brew_key_order_and_installed_state() {
     assert!(human.contains("Required (1): libbar\n"), "{human}");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn zsh_shellenv_moves_only_its_own_paths_to_the_front() {
+    let fixture = Fixture::new();
+    let snippet = stdout(&fixture.run_env(&["shellenv", "zsh"], "FERMENT_PREFIX", "/brew[1]"));
+    let run = |setup: &str| {
+        let script = format!("{setup}\n{snippet}{snippet}print -rl -- \"$PATH\" \"$FPATH\"");
+        let output = Command::new("/bin/zsh")
+            .env_clear()
+            .args(["-feuc", &script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        stdout(&output)
+    };
+
+    // Match the prefix literally and keep unrelated duplicates and empty entries.
+    assert_eq!(
+        run(
+            "PATH='/custom:/brew[1]/sbin::/custom:/brew[1]/bin:/brew1/bin:'\n\
+             FPATH='/my functions:/brew[1]/share/zsh/site-functions:/my functions'"
+        ),
+        "/brew[1]/bin:/brew[1]/sbin:/custom::/custom:/brew1/bin:\n\
+         /brew[1]/share/zsh/site-functions:/my functions:/my functions\n"
+    );
+    assert_eq!(
+        run("unset PATH FPATH"),
+        "/brew[1]/bin:/brew[1]/sbin\n/brew[1]/share/zsh/site-functions\n"
+    );
+}
+
 #[test]
 fn paths_and_shellenv() {
     let fixture = Fixture::new();

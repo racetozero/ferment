@@ -350,6 +350,15 @@ pub fn config(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
     Ok(0)
 }
 
+// Move only our entries to the front, preserving the user's order and empty
+// fields. An unset PATH must not gain an empty field (the current directory).
+const ZSH_PATHS: &str = r#"[[ -v PATH ]] || path=();
+[[ -v FPATH ]] || fpath=();
+path=("$HOMEBREW_PREFIX/sbin" "${path[@]:#"$HOMEBREW_PREFIX/sbin"}");
+path=("$HOMEBREW_PREFIX/bin" "${path[@]:#"$HOMEBREW_PREFIX/bin"}");
+fpath=("$HOMEBREW_PREFIX/share/zsh/site-functions" "${fpath[@]:#"$HOMEBREW_PREFIX/share/zsh/site-functions"}");
+export PATH FPATH;"#;
+
 pub fn shellenv(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
     let named = args.named()?;
     let prefix = ctx.config.paths.prefix.display().to_string();
@@ -416,17 +425,16 @@ pub fn shellenv(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
              [System.Environment]::SetEnvironmentVariable('INFOPATH',('{prefix}/share/info:'+${{ENV:INFOPATH}}),[System.EnvironmentVariableTarget]::Process)\n"
         ),
         other => {
-            let zsh = if other == "zsh" || other == "-zsh" {
-                format!("fpath[1,0]=\"{prefix}/share/zsh/site-functions\";\nexport FPATH;\n")
+            let paths = if matches!(other, "zsh" | "-zsh") {
+                ZSH_PATHS.to_owned()
             } else {
-                String::new()
+                format!("export PATH=\"{prefix}/bin:{prefix}/sbin${{PATH+:$PATH}}\";")
             };
             format!(
                 "export HOMEBREW_PREFIX=\"{prefix}\";\n\
                  export HOMEBREW_CELLAR=\"{cellar}\";\n\
                  export HOMEBREW_REPOSITORY=\"{repository}\";\n\
-                 {zsh}\
-                 export PATH=\"{prefix}/bin:{prefix}/sbin${{PATH+:$PATH}}\";\n\
+                 {paths}\n\
                  [ -z \"${{MANPATH-}}\" ] || {{ export MANPATH=\"${{MANPATH%\"${{MANPATH##*[!:]}}\"}}\"; export MANPATH=\":${{MANPATH#\"${{MANPATH%%[!:]*}}\"}}\"; }};\n\
                  export INFOPATH=\"{prefix}/share/info:${{INFOPATH:-}}\";\n"
             )
