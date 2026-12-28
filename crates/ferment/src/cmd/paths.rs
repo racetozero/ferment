@@ -428,7 +428,11 @@ pub fn shellenv(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
                  {zsh}\
                  export PATH=\"{prefix}/bin:{prefix}/sbin${{PATH+:$PATH}}\";\n\
                  [ -z \"${{MANPATH-}}\" ] || {{ export MANPATH=\"${{MANPATH%\"${{MANPATH##*[!:]}}\"}}\"; export MANPATH=\":${{MANPATH#\"${{MANPATH%%[!:]*}}\"}}\"; }};\n\
-                 export INFOPATH=\"{prefix}/share/info:${{INFOPATH:-}}\";\n"
+                 case \":${{INFOPATH-}}:\" in\n\
+                 *\":$HOMEBREW_PREFIX/share/info:\"*) ;;\n\
+                 *) INFOPATH=\"$HOMEBREW_PREFIX/share/info:${{INFOPATH-}}\" ;;\n\
+                 esac;\n\
+                 export INFOPATH;\n"
             )
         }
     };
