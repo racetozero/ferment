@@ -75,6 +75,18 @@ fm upgrade
 To update only ferment, run `fm self-update`. To make `fm upgrade` leave
 ferment alone, set `FERMENT_NO_SELF_UPDATE=1`.
 
+`fm self-update --check --json` compares the installed version with the latest
+release or the target given by `--version`. It never installs anything.
+
+```json
+{"current_version":"0.0.3","target_version":"0.0.4","update_available":true}
+```
+
+The check exits 1 for a newer target and 0 otherwise. Errors exit nonzero
+and leave stdout empty. In agent mode, `--check --json` returns these fields
+in `data` with `ok: true` even for exit 1. Errors use the usual `ok: false`
+envelope. Without `--json`, agent mode still returns `data.lines`.
+
 Homebrew on macOS and Linux:
 
 ```bash

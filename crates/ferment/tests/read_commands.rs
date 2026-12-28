@@ -949,6 +949,78 @@ fn uninstall_refuses_names_that_are_not_one_directory() {
 }
 
 #[test]
+fn self_update_check_reports_versions_without_installing() {
+    let fixture = Fixture::new();
+    let current = env!("CARGO_PKG_VERSION");
+    // --force permits checks in debug builds. Never contact a real release server.
+    let check = |args: &[&str]| {
+        fixture
+            .command()
+            .env("FERMENT_RELEASES_URL", "invalid:")
+            .args(["self-update", "--check", "--force"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (version, target, available) in [
+        (current, current, false),
+        ("0.0.0", "0.0.0", false),
+        ("v999.0.0", "999.0.0", true),
+    ] {
+        let output = check(&["--version", version, "--json"]);
+        let data: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{}", stderr(&output)));
+        assert_eq!(output.status.code(), Some(i32::from(available)));
+        assert_eq!(
+            data,
+            serde_json::json!({
+                "current_version": current,
+                "target_version": target,
+                "update_available": available,
+            })
+        );
+    }
+    let agent = check(&["--agent", "--json", "--version=999.0.0"]);
+    let envelope: serde_json::Value = serde_json::from_slice(&agent.stdout).unwrap();
+    assert_eq!(agent.status.code(), Some(1));
+    assert_eq!(envelope["ok"], true);
+    assert_eq!(envelope["data"]["update_available"], true);
+    assert_eq!(envelope["meta"]["exit_code"], 1);
+
+    let plain = check(&["--version", current]);
+    assert_eq!(
+        stdout(&plain),
+        format!("ferment {current} is up to date.\n")
+    );
+    let legacy = check(&["--version", current, "--agent"]);
+    let envelope: serde_json::Value = serde_json::from_slice(&legacy.stdout).unwrap();
+    assert_eq!(envelope["data"]["lines"][0], stdout(&plain).trim_end());
+
+    // A failed lookup must not look like an available update.
+    let failed = check(&["--json"]);
+    assert!(!failed.status.success());
+    assert!(stdout(&failed).is_empty());
+    assert!(!failed.stderr.is_empty());
+}
+
+#[test]
+fn self_update_json_requires_check() {
+    let fixture = Fixture::new();
+    let output = fixture.run_env(
+        &["selfupdate", "--json"],
+        "FERMENT_RELEASES_URL",
+        "invalid:",
+    );
+    assert!(!output.status.success());
+    assert!(stdout(&output).is_empty());
+    assert!(
+        stderr(&output).contains("--json requires --check"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn agent_mode_prints_one_json_line_for_success_and_failure() {
     let fixture = Fixture::new();
     fixture.keg("foo", "1.1", true, true, &["libbar"]);

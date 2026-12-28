@@ -114,6 +114,10 @@ fn installed_by_package_manager() -> Option<PathBuf> {
 
 pub fn self_update(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
     let check = args.flag(&["--check"]);
+    let json = args.flag(&["--json"]);
+    if json && !check {
+        bail!("Invalid usage: --json requires --check");
+    }
     let force = args.flag(&["--force", "-f"]);
     let requested = args.value("--version");
     args.named()?;
@@ -139,12 +143,20 @@ pub fn self_update(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         None => runtime.block_on(latest_version(&client, &releases))?,
     };
     if check {
-        if target > current {
+        let available = target > current;
+        if json {
+            let result = serde_json::json!({
+                "current_version": current.to_string(),
+                "target_version": target.to_string(),
+                "update_available": available,
+            });
+            println!("{result}");
+        } else if available {
             println!("ferment {current} -> {target} is available. Run `fm self-update`.");
-            return Ok(1);
+        } else {
+            println!("ferment {current} is up to date.");
         }
-        println!("ferment {current} is up to date.");
-        return Ok(0);
+        return Ok(u8::from(available));
     }
     if target == current && !force {
         println!("ferment {current} is up to date.");

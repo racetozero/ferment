@@ -43,5 +43,5 @@ description: Use the `fm` CLI (ferment, a fast drop-in replacement for Homebrew)
 
 - `fm doctor --agent`: problems with the installation, each with `remediation.commands`.
 - `fm update --agent`: refresh the package index and taps.
-- `fm self-update --agent --check`: is a newer ferment available.
+- `fm self-update --check --json --agent` reports `current_version`, `target_version` and `update_available` in `data`. A newer version gives `ok: true` and exit 1.
 - `fm skill --agent`, `--list`, `--install DIR`: this skill.
