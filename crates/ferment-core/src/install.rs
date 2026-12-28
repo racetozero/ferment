@@ -503,12 +503,14 @@ pub struct Outcome {
     pub failures: Vec<(String, anyhow::Error)>,
 }
 
-/// Download, pour, link and record every step of the plan.
+/// Download, pour, link and record every step of the plan. The queued casks
+/// are downloaded in the same batch, unless the plan has no steps.
 pub fn execute(
     config: &Config,
     index: &Index,
     plan: &Plan,
     options: &InstallOptions,
+    casks: &mut crate::cask::fetch::Queue,
 ) -> Result<Outcome> {
     let mut outcome = Outcome::default();
     if plan.steps.is_empty() {
@@ -550,7 +552,12 @@ pub fn execute(
     }
 
     if !options.quiet {
-        let names: Vec<&str> = plan.steps.iter().map(|step| step.name.as_str()).collect();
+        let names: Vec<&str> = plan
+            .steps
+            .iter()
+            .map(|step| step.name.as_str())
+            .chain(casks.jobs.iter().map(|job| job.token.as_str()))
+            .collect();
         ui::ohai(&format!("Fetching downloads for: {}", names.join(", ")));
     }
     let staging = staging_root(&config.paths).join(format!("ferment-{}", std::process::id()));
@@ -582,7 +589,7 @@ pub fn execute(
     timing("planned");
     let quiet = options.quiet;
     let results =
-        download::fetch_all_cached_first(config, jobs.clone(), &staging, |job, result| {
+        download::fetch_all_cached_first(config, jobs.clone(), &staging, casks, |job, result| {
             if quiet {
                 return;
             }

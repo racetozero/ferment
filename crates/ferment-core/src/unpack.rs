@@ -8,45 +8,33 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 
-/// A reader that hashes everything read through it and optionally copies it
-/// to a file (the download cache) at the same time.
+/// A reader that hashes everything read through it.
 pub struct HashingReader<R> {
     inner: R,
     hasher: Sha256,
-    copy: Option<File>,
-    pub bytes: u64,
 }
 
 impl<R: Read> HashingReader<R> {
-    pub fn new(inner: R, copy: Option<File>) -> HashingReader<R> {
+    pub fn new(inner: R) -> HashingReader<R> {
         HashingReader {
             inner,
             hasher: Sha256::new(),
-            copy,
-            bytes: 0,
         }
     }
 
     /// Read to the end (so trailing bytes after the tar end are hashed too)
     /// and return the hex digest.
-    pub fn finish(mut self) -> io::Result<(String, Option<File>)> {
+    pub fn finish(mut self) -> io::Result<String> {
         let mut sink = [0u8; 64 * 1024];
         while self.read(&mut sink)? > 0 {}
-        let digest = self.hasher.finalize();
-        Ok((crate::hex(&digest), self.copy))
+        Ok(crate::hex(&self.hasher.finalize()))
     }
 }
 
 impl<R: Read> Read for HashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buf)?;
-        if read > 0 {
-            self.hasher.update(&buf[..read]);
-            if let Some(file) = &mut self.copy {
-                file.write_all(&buf[..read])?;
-            }
-            self.bytes += read as u64;
-        }
+        self.hasher.update(&buf[..read]);
         Ok(read)
     }
 }
@@ -479,14 +467,14 @@ pub fn untar(
 /// removes what was written (it is in the staging directory).
 pub fn unpack_file(path: &Path, sha256: &str, root: &Path, needles: &[&[u8]]) -> Result<Unpacked> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut reader = HashingReader::new(io::BufReader::with_capacity(64 * 1024, file), None);
+    let mut reader = HashingReader::new(io::BufReader::with_capacity(64 * 1024, file));
     let unpacked = untar(
         flate2::read::GzDecoder::new(&mut reader),
         root,
         needles,
         true,
     );
-    let (actual, _) = reader
+    let actual = reader
         .finish()
         .with_context(|| format!("read {}", path.display()))?;
     if actual != sha256 {

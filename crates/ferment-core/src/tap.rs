@@ -1015,6 +1015,7 @@ fn pour_bottle(
         config,
         vec![job.clone()],
         staging.path(),
+        &mut crate::cask::fetch::Queue::default(),
         |_, _| {},
     )?
     .into_iter()

@@ -35,13 +35,14 @@ impl Bars {
         )
     }
 
-    /// A bar for one download; `total` is its size when known.
-    pub fn add(&self, name: &str, total: Option<u64>) -> Bar {
+    /// A bar for one download that already has `have` bytes; `rest` is the
+    /// size of what is still to come, when known.
+    pub fn add(&self, name: &str, have: u64, rest: Option<u64>) -> Bar {
         let Some(bars) = &self.0 else {
             return Bar(None);
         };
-        let bar = match total {
-            Some(total) => ProgressBar::new(total).with_style(
+        let bar = match rest {
+            Some(rest) => ProgressBar::new(have + rest).with_style(
                 ProgressStyle::with_template(
                     "{prefix:>24.bold} {bar:28.cyan/blue} {bytes:>9}/{total_bytes:<9} {bytes_per_sec:>11}",
                 )
@@ -54,7 +55,10 @@ impl Bars {
             ),
         };
         let name: String = name.chars().take(24).collect();
-        Bar(Some(bars.add(bar.with_prefix(name))))
+        let bar = bars.add(bar.with_prefix(name).with_position(have));
+        // The bytes from an earlier run do not count for the speed.
+        bar.reset_eta();
+        Bar(Some(bar))
     }
 
     /// Run `f` with the bars hidden, so lines it prints are not torn.

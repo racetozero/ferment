@@ -8,6 +8,9 @@
 //! checksum is verified, as brew does.
 
 use crate::config::Config;
+use crate::partial::Partial;
+use crate::progress::Bars;
+use crate::ui;
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures_util::StreamExt as _;
 use serde_json::{Map, Value};
@@ -44,7 +47,45 @@ pub struct Fetched {
     pub from_cache: bool,
 }
 
+/// Cask downloads that wait for the next batch, so they run together with
+/// the bottles of the same command, as in brew.
+#[derive(Default)]
+pub struct Queue {
+    pub jobs: Vec<FetchJob>,
+    /// One result for each job, in order, once `jobs` is empty again.
+    pub results: Vec<Result<Fetched>>,
+    pub quiet: bool,
+}
+
+impl Queue {
+    /// Download the waiting jobs and report each one as it finishes.
+    pub async fn fetch(&mut self, config: &Config, bars: Arc<Bars>) -> Result<()> {
+        if self.jobs.is_empty() {
+            return Ok(());
+        }
+        let jobs = std::mem::take(&mut self.jobs);
+        let quiet = self.quiet;
+        self.results = fetch_all(config, jobs, bars, |job, result| {
+            if quiet {
+                return;
+            }
+            let mark = match (ui::emoji(), result) {
+                (false, _) => "==>",
+                (true, Ok(_)) => "✔︎",
+                (true, Err(_)) => "✘",
+            };
+            ui::say(format_args!("{mark} Cask {} ({})", job.token, job.version));
+        })
+        .await?;
+        Ok(())
+    }
+}
+
 pub fn sha256_file(path: &Path) -> Result<String> {
+    Ok(crate::hex(&hash_file(path)?.finalize()))
+}
+
+fn hash_file(path: &Path) -> Result<sha2::Sha256> {
     use std::io::Read as _;
     let mut file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut hasher = sha2::Sha256::new();
@@ -58,7 +99,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(crate::hex(&hasher.finalize()))
+    Ok(hasher)
 }
 
 /// Whether a URL is a git checkout (Google Fonts casks), which ferment
@@ -291,21 +332,31 @@ enum Failure {
     Fatal(anyhow::Error),
 }
 
-/// Download into `<prefix><basename>.<pid>.incomplete`, hashing as bytes arrive,
-/// then rename. Returns the final path and its sha256.
+/// Download into `<sha256(url)>.incomplete`, hashing as bytes arrive, then
+/// rename. Returns the final path, its sha256 and whether the download
+/// continued an earlier one.
 async fn download(
     client: &reqwest::Client,
     config: &Config,
     job: &FetchJob,
-    bars: &crate::progress::Bars,
-) -> Result<(PathBuf, String), Failure> {
-    let response = build_request(client, job).send().await.map_err(|error| {
-        Failure::Retry(anyhow!(
-            "download {} from {}: {error}. Check your network or proxy (HTTPS_PROXY)",
-            job.token,
-            job.url
-        ))
-    })?;
+    bars: &Bars,
+) -> Result<(PathBuf, String, bool), Failure> {
+    // Without a checksum, nothing would show that the file at the URL changed
+    // between the two parts. A POST request has no parts.
+    let resumable =
+        job.sha256.is_some() && job.url_kwargs.get("using").and_then(Value::as_str) != Some("post");
+    let partial = Partial::open(config, &crate::sha256_hex(job.url.as_bytes()), resumable)
+        .map_err(Failure::Fatal)?;
+    let (response, have) = partial
+        .send(build_request(client, job))
+        .await
+        .map_err(|error| {
+            Failure::Retry(anyhow!(
+                "download {} from {}: {error}. Check your network or proxy (HTTPS_PROXY)",
+                job.token,
+                job.url
+            ))
+        })?;
     let status = response.status();
     if !status.is_success() {
         let error = anyhow!(
@@ -331,44 +382,49 @@ async fn download(
         cache_prefix(config, &job.url),
         sanitize(&name)
     ));
-    let mut incomplete = target.clone().into_os_string();
-    // Per process: two installs of the same cask must not share it.
-    incomplete.push(format!(".{}.incomplete", std::process::id()));
-    let incomplete = PathBuf::from(incomplete);
     let fatal = |error: std::io::Error, what: &str| {
-        Failure::Fatal(anyhow!("{what} {}: {error}", incomplete.display()))
+        Failure::Fatal(anyhow!("{what} {}: {error}", partial.path.display()))
     };
-    let mut hasher = sha2::Sha256::new();
-    // Every error from here on removes the partial file.
-    let written = async {
-        let mut file = tokio::fs::File::create(&incomplete)
+    let mut hasher = if have > 0 {
+        let path = partial.path.clone();
+        tokio::task::spawn_blocking(move || hash_file(&path))
             .await
-            .map_err(|error| fatal(error, "create"))?;
-        let bar = bars.add(&job.token, response.content_length());
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|error| {
-                Failure::Retry(anyhow!("download {} from {}: {error}", job.token, job.url))
-            })?;
-            hasher.update(&chunk);
-            bar.inc(chunk.len());
-            file.write_all(&chunk)
-                .await
-                .map_err(|error| fatal(error, "write"))?;
-        }
-        drop(bar);
-        file.flush().await.map_err(|error| fatal(error, "write"))?;
-        drop(file);
-        tokio::fs::rename(&incomplete, &target)
+            .context("hash a partial download")
+            .flatten()
+            .map_err(Failure::Fatal)?
+    } else {
+        sha2::Sha256::new()
+    };
+    let mut file =
+        tokio::fs::File::from_std(partial.writer().map_err(|error| fatal(error, "open"))?);
+    let bar = bars.add(&job.token, have, response.content_length());
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                // The next attempt continues after the bytes written so far.
+                let _ = file.flush().await;
+                return Err(Failure::Retry(anyhow!(
+                    "download {} from {}: {error}",
+                    job.token,
+                    job.url
+                )));
+            }
+        };
+        hasher.update(&chunk);
+        bar.inc(chunk.len());
+        file.write_all(&chunk)
             .await
-            .map_err(|error| fatal(error, "rename"))
+            .map_err(|error| fatal(error, "write"))?;
     }
-    .await;
-    if let Err(error) = written {
-        let _ = tokio::fs::remove_file(&incomplete).await;
-        return Err(error);
-    }
-    Ok((target, crate::hex(&hasher.finalize())))
+    drop(bar);
+    file.flush().await.map_err(|error| fatal(error, "write"))?;
+    drop(file);
+    tokio::fs::rename(&partial.path, &target)
+        .await
+        .map_err(|error| fatal(error, "rename"))?;
+    Ok((target, crate::hex(&hasher.finalize()), have > 0))
 }
 
 fn mismatch(job: &FetchJob, expected: &str, actual: &str) -> anyhow::Error {
@@ -383,7 +439,7 @@ async fn fetch_one(
     client: reqwest::Client,
     config: Arc<Config>,
     job: FetchJob,
-    bars: Arc<crate::progress::Bars>,
+    bars: Arc<Bars>,
 ) -> Result<Fetched> {
     if is_git(&job.url, &job.url_kwargs) {
         bail!(
@@ -424,7 +480,7 @@ async fn fetch_one(
             tokio::time::sleep(std::time::Duration::from_millis(500 << attempt)).await;
         }
         match download(&client, &config, &job, &bars).await {
-            Ok((path, actual)) => {
+            Ok((path, actual, resumed)) => {
                 if job.quarantine {
                     quarantine(&path)?;
                 }
@@ -432,7 +488,14 @@ async fn fetch_one(
                     && *expected != actual
                 {
                     let _ = std::fs::remove_file(&path);
-                    return Err(mismatch(&job, expected, &actual));
+                    let error = mismatch(&job, expected, &actual);
+                    // The file at the URL may have changed since the first
+                    // part was downloaded: get all of it again.
+                    if resumed {
+                        last = Some(error);
+                        continue;
+                    }
+                    return Err(error);
                 }
                 cask_symlink(&config, &job, &path);
                 return Ok(Fetched {
@@ -453,12 +516,12 @@ async fn fetch_one(
 pub async fn fetch_all(
     config: &Config,
     jobs: Vec<FetchJob>,
+    bars: Arc<Bars>,
     on_done: impl Fn(&FetchJob, &Result<Fetched>),
 ) -> Result<Vec<Result<Fetched>>> {
     let client = crate::http::client()?;
     let config = Arc::new(config.clone());
     let semaphore = Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
-    let bars = Arc::new(crate::progress::Bars::start());
     let mut tasks = futures_util::stream::FuturesUnordered::new();
     for (position, job) in jobs.iter().cloned().enumerate() {
         let (client, config, semaphore, bars) = (

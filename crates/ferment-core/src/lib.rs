@@ -49,6 +49,7 @@ pub mod interrupt;
 pub mod keg_store;
 pub mod link;
 pub mod outdated;
+pub mod partial;
 pub mod post_install;
 mod post_install_actions;
 pub mod process;

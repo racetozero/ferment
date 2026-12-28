@@ -181,6 +181,7 @@ pub fn fetch_casks(ctx: &mut Ctx, tokens: &[String], force: bool) -> Result<u8> 
         let results = runtime.block_on(fetch::fetch_all(
             &config,
             batch,
+            std::sync::Arc::new(ferment_core::progress::Bars::start()),
             |job, result| match result {
                 Ok(_) if options.quiet => {}
                 Ok(file) => {
@@ -205,13 +206,28 @@ struct Planned {
     from: Option<String>,
 }
 
-pub fn install(
+/// Casks that passed their checks. `downloads` can join the batch of another
+/// install before `install` runs, which downloads what is still queued.
+pub struct Plan {
+    planned: Vec<Planned>,
+    /// The formulae the casks depend on.
+    formulae: Vec<String>,
+    /// The download of each planned cask, or why it has none.
+    jobs: Vec<Result<fetch::FetchJob>>,
+    pub downloads: fetch::Queue,
+    options: CaskOptions,
+    mode: Mode,
+    /// The exit code so far: 1 when a cask failed its checks.
+    code: u8,
+}
+
+pub fn plan(
     ctx: &mut Ctx,
     tokens: &[String],
     options: &InstallOptions,
     mut cask_options: CaskOptions,
     mode: Mode,
-) -> Result<u8> {
+) -> Result<Plan> {
     cask_options.force = options.force;
     cask_options.dry_run = options.dry_run;
     cask_options.verbose = options.verbose;
@@ -347,9 +363,7 @@ pub fn install(
                 continue;
             }
             for formula in prepared.dependencies("formula") {
-                if ferment_core::cellar::kegs(&paths, &formula).is_empty()
-                    && !formulae.contains(&formula)
-                {
+                if !formulae.contains(&formula) {
                     formulae.push(formula);
                 }
             }
@@ -403,192 +417,211 @@ pub fn install(
             });
         }
     }
-    if planned.is_empty() {
-        return Ok(code);
-    }
-
-    if cask_options.dry_run {
-        let verb = if mode == Mode::Upgrade {
-            "upgrade"
-        } else {
-            "install"
-        };
-        let noun = if planned.len() == 1 { "cask" } else { "casks" };
-        ui::ohai(&format!("Would {verb} {} {noun}:", planned.len()));
-        for item in &planned {
-            match &item.from {
-                Some(from) if item.action == Action::Upgrade => ui::say(format_args!(
-                    "{} {from} -> {}",
-                    item.prepared.token,
-                    item.prepared.version()
-                )),
-                _ => ui::say(format_args!(
-                    "{} {}",
-                    item.prepared.token,
-                    item.prepared.version()
-                )),
-            }
-        }
-        return Ok(code);
-    }
-
-    if !formulae.is_empty() {
-        ui::ohai(&format!("Installing dependencies: {}", formulae.join(", ")));
-        let index = ctx.index()?;
-        let dependency_options = InstallOptions {
-            as_dependency: true,
-            ..options.clone()
-        };
-        let plan = ferment_core::install::plan(
-            &config,
-            index,
-            &formulae,
-            Mode::Install,
-            &dependency_options,
-        )?;
-        let outcome = ferment_core::install::execute(&config, index, &plan, &dependency_options)?;
-        if let Some((name, error)) = outcome.failures.first() {
-            bail!("the formula dependency {name} could not be installed: {error:#}");
-        }
-    }
-
-    let upgrades: Vec<&Planned> = planned
-        .iter()
-        .filter(|item| item.action == Action::Upgrade)
-        .collect();
-    if mode == Mode::Upgrade && !upgrades.is_empty() {
-        let noun = if upgrades.len() == 1 {
-            "package"
-        } else {
-            "packages"
-        };
-        ui::ohai(&format!("Upgrading {} outdated {noun}:", upgrades.len()));
-        for item in &upgrades {
-            ui::say(format_args!(
-                "{} {} -> {}",
-                item.prepared.token,
-                item.from.as_deref().unwrap_or(""),
-                item.prepared.version()
-            ));
-        }
-    }
-
     let jobs: Vec<Result<fetch::FetchJob>> = planned
         .iter()
         .map(|item| item.prepared.fetch_job(&cask_options))
         .collect();
-    let runnable: Vec<fetch::FetchJob> = jobs
-        .iter()
-        .filter_map(|job| job.as_ref().ok().cloned())
-        .collect();
-    if !cask_options.quiet && !runnable.is_empty() {
-        let names: Vec<&str> = runnable.iter().map(|job| job.token.as_str()).collect();
-        ui::ohai(&format!("Fetching downloads for: {}", names.join(", ")));
-    }
-    let quiet = cask_options.quiet;
-    let runtime = ferment_core::runtime()?;
-    let mut fetched = runtime
-        .block_on(fetch::fetch_all(&config, runnable, |job, result| {
-            if quiet {
-                return;
-            }
-            match result {
-                Ok(_) => ui::say(format_args!(
-                    "{} Cask {} ({})",
-                    if ui::emoji() { "✔︎" } else { "==>" },
-                    job.token,
-                    job.version
-                )),
-                Err(_) => ui::say(format_args!(
-                    "{} Cask {} ({})",
-                    if ui::emoji() { "✘" } else { "==>" },
-                    job.token,
-                    job.version
-                )),
-            }
-        }))?
-        .into_iter();
-    drop(runtime);
-
-    let index = ctx.index()?;
-    let meta = Meta {
-        homebrew_version: index.meta.homebrew_version.clone(),
-        tap_git_head: Some(index.meta.cask_tap_git_head.clone()).filter(|head| !head.is_empty()),
-        source_path: ferment_core::index::jws_path(
-            &config.paths.api_cache(),
-            &config.platform.bottle_tag(),
-        ),
+    let downloads = fetch::Queue {
+        jobs: jobs.iter().flatten().cloned().collect(),
+        results: Vec::new(),
+        quiet: cask_options.quiet,
     };
-    let mut caveats: Vec<(String, String)> = Vec::new();
-    for (item, job) in planned.iter().zip(jobs) {
-        let token = &item.prepared.token;
-        let download = match job {
-            Ok(_) => fetched
-                .next()
-                .unwrap_or_else(|| Err(anyhow::anyhow!("the download of {token} did not run"))),
-            Err(error) => Err(error),
-        };
-        let download = match download {
-            Ok(download) => download,
-            Err(error) => {
-                ui::error(&format!("{error:#}"));
-                code = 1;
-                continue;
-            }
-        };
-        // A `version :latest` cask is current when the new download has the
-        // sha256 recorded at its install.
-        if item.action == Action::Upgrade && item.prepared.version() == "latest" {
-            let recorded = std::fs::read_to_string(
-                state::metadata_dir(&paths, token).join("LATEST_DOWNLOAD_SHA256"),
-            )
-            .unwrap_or_default();
-            if recorded.trim() == download.sha256 {
-                ui::warn(&format!(
-                    "Not upgrading {token}, the latest version is already installed"
-                ));
-                continue;
-            }
+    Ok(Plan {
+        planned,
+        formulae,
+        jobs,
+        downloads,
+        options: cask_options,
+        mode,
+        code,
+    })
+}
+
+impl Plan {
+    pub fn install(self, ctx: &mut Ctx, options: &InstallOptions) -> Result<u8> {
+        let Plan {
+            planned,
+            mut formulae,
+            jobs,
+            mut downloads,
+            options: cask_options,
+            mode,
+            mut code,
+        } = self;
+        let config = ctx.config.clone();
+        let paths = config.paths.clone();
+        if planned.is_empty() {
+            return Ok(code);
         }
-        if item.action == Action::Upgrade && mode == Mode::Upgrade {
-            ui::ohai(&format!("Upgrading {token}"));
-            ui::say(format_args!(
-                "  {} -> {}",
-                item.from.as_deref().unwrap_or(""),
-                item.prepared.version()
-            ));
-        }
-        match installer::install(
-            &config,
-            &item.prepared,
-            &download,
-            item.action,
-            &cask_options,
-            &meta,
-            item.on_request,
-        ) {
-            Ok(()) => {
-                if let Some(text) = item.prepared.caveats() {
-                    caveats.push((token.clone(), text));
+
+        if cask_options.dry_run {
+            let verb = if mode == Mode::Upgrade {
+                "upgrade"
+            } else {
+                "install"
+            };
+            let noun = if planned.len() == 1 { "cask" } else { "casks" };
+            ui::ohai(&format!("Would {verb} {} {noun}:", planned.len()));
+            for item in &planned {
+                match &item.from {
+                    Some(from) if item.action == Action::Upgrade => ui::say(format_args!(
+                        "{} {from} -> {}",
+                        item.prepared.token,
+                        item.prepared.version()
+                    )),
+                    _ => ui::say(format_args!(
+                        "{} {}",
+                        item.prepared.token,
+                        item.prepared.version()
+                    )),
                 }
             }
-            Err(error) => {
-                ui::error(&format!("{token}: {error:#}"));
-                code = 1;
+            return Ok(code);
+        }
+
+        formulae.retain(|formula| ferment_core::cellar::kegs(&paths, formula).is_empty());
+        if !formulae.is_empty() {
+            ui::ohai(&format!("Installing dependencies: {}", formulae.join(", ")));
+            let index = ctx.index()?;
+            let dependency_options = InstallOptions {
+                as_dependency: true,
+                ..options.clone()
+            };
+            let plan = ferment_core::install::plan(
+                &config,
+                index,
+                &formulae,
+                Mode::Install,
+                &dependency_options,
+            )?;
+            let outcome = ferment_core::install::execute(
+                &config,
+                index,
+                &plan,
+                &dependency_options,
+                &mut downloads,
+            )?;
+            if let Some((name, error)) = outcome.failures.first() {
+                bail!("the formula dependency {name} could not be installed: {error:#}");
             }
         }
-    }
-    if !caveats.is_empty() {
-        ui::ohai("Caveats");
-        for (token, text) in caveats {
-            ui::ohai(&token);
-            ui::put(format_args!("{text}"));
-            if !text.ends_with('\n') {
-                ui::say(format_args!(""));
+
+        let upgrades: Vec<&Planned> = planned
+            .iter()
+            .filter(|item| item.action == Action::Upgrade)
+            .collect();
+        if mode == Mode::Upgrade && !upgrades.is_empty() {
+            let noun = if upgrades.len() == 1 {
+                "package"
+            } else {
+                "packages"
+            };
+            ui::ohai(&format!("Upgrading {} outdated {noun}:", upgrades.len()));
+            for item in &upgrades {
+                ui::say(format_args!(
+                    "{} {} -> {}",
+                    item.prepared.token,
+                    item.from.as_deref().unwrap_or(""),
+                    item.prepared.version()
+                ));
             }
         }
+
+        if !downloads.jobs.is_empty() {
+            if !downloads.quiet {
+                let names: Vec<&str> = downloads
+                    .jobs
+                    .iter()
+                    .map(|job| job.token.as_str())
+                    .collect();
+                ui::ohai(&format!("Fetching downloads for: {}", names.join(", ")));
+            }
+            let bars = std::sync::Arc::new(ferment_core::progress::Bars::start());
+            ferment_core::runtime()?.block_on(downloads.fetch(&config, bars))?;
+        }
+        let mut fetched = downloads.results.into_iter();
+
+        let index = ctx.index()?;
+        let meta = Meta {
+            homebrew_version: index.meta.homebrew_version.clone(),
+            tap_git_head: Some(index.meta.cask_tap_git_head.clone())
+                .filter(|head| !head.is_empty()),
+            source_path: ferment_core::index::jws_path(
+                &config.paths.api_cache(),
+                &config.platform.bottle_tag(),
+            ),
+        };
+        let mut caveats: Vec<(String, String)> = Vec::new();
+        for (item, job) in planned.iter().zip(jobs) {
+            let token = &item.prepared.token;
+            let download = match job {
+                Ok(_) => fetched
+                    .next()
+                    .unwrap_or_else(|| Err(anyhow::anyhow!("the download of {token} did not run"))),
+                Err(error) => Err(error),
+            };
+            let download = match download {
+                Ok(download) => download,
+                Err(error) => {
+                    ui::error(&format!("{error:#}"));
+                    code = 1;
+                    continue;
+                }
+            };
+            // A `version :latest` cask is current when the new download has the
+            // sha256 recorded at its install.
+            if item.action == Action::Upgrade && item.prepared.version() == "latest" {
+                let recorded = std::fs::read_to_string(
+                    state::metadata_dir(&paths, token).join("LATEST_DOWNLOAD_SHA256"),
+                )
+                .unwrap_or_default();
+                if recorded.trim() == download.sha256 {
+                    ui::warn(&format!(
+                        "Not upgrading {token}, the latest version is already installed"
+                    ));
+                    continue;
+                }
+            }
+            if item.action == Action::Upgrade && mode == Mode::Upgrade {
+                ui::ohai(&format!("Upgrading {token}"));
+                ui::say(format_args!(
+                    "  {} -> {}",
+                    item.from.as_deref().unwrap_or(""),
+                    item.prepared.version()
+                ));
+            }
+            match installer::install(
+                &config,
+                &item.prepared,
+                &download,
+                item.action,
+                &cask_options,
+                &meta,
+                item.on_request,
+            ) {
+                Ok(()) => {
+                    if let Some(text) = item.prepared.caveats() {
+                        caveats.push((token.clone(), text));
+                    }
+                }
+                Err(error) => {
+                    ui::error(&format!("{token}: {error:#}"));
+                    code = 1;
+                }
+            }
+        }
+        if !caveats.is_empty() {
+            ui::ohai("Caveats");
+            for (token, text) in caveats {
+                ui::ohai(&token);
+                ui::put(format_args!("{text}"));
+                if !text.ends_with('\n') {
+                    ui::say(format_args!(""));
+                }
+            }
+        }
+        Ok(code)
     }
-    Ok(code)
 }
 
 pub fn uninstall(

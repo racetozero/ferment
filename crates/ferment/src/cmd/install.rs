@@ -3,6 +3,7 @@
 use super::Ctx;
 use crate::args::Args;
 use anyhow::{Result, bail};
+use ferment_core::cask::{CaskOptions, fetch::Queue};
 use ferment_core::cellar;
 use ferment_core::install::{self, InstallOptions, Mode};
 use ferment_core::ui;
@@ -118,7 +119,12 @@ pub(super) fn is_tap_name(name: &str) -> bool {
 
 /// Install tap formulae: their core dependencies first through the bottle
 /// plan, then each formula from its source with the Ruby subset.
-fn run_tap_formulae(ctx: &mut Ctx, names: &[String], options: &InstallOptions) -> Result<u8> {
+fn run_tap_formulae(
+    ctx: &mut Ctx,
+    names: &[String],
+    options: &InstallOptions,
+    casks: &mut Queue,
+) -> Result<u8> {
     let config = ctx.config.clone();
     let mut code = 0;
     for name in names {
@@ -172,7 +178,7 @@ fn run_tap_formulae(ctx: &mut Ctx, names: &[String], options: &InstallOptions) -
                 ..options.clone()
             };
             // Like brew, a formula whose dependency failed is not installed.
-            if run_formulae(ctx, &deps, Mode::Install, &dep_options)? != 0 {
+            if run_formulae(ctx, &deps, Mode::Install, &dep_options, casks)? != 0 {
                 ui::error(&format!(
                     "{name} was not installed because a dependency failed (see above). Fix that dependency, for example with `fm trust`, and install {name} again"
                 ));
@@ -237,11 +243,36 @@ fn run_tap_formulae(ctx: &mut Ctx, names: &[String], options: &InstallOptions) -
     Ok(code)
 }
 
-pub(super) fn run_formulae(
+/// Install formulae, then casks, and download both in one batch.
+pub(super) fn run(
+    ctx: &mut Ctx,
+    (formulae, formula_mode): (&[String], Mode),
+    (casks, cask_mode): (&[String], Mode),
+    options: &InstallOptions,
+    cask_options: CaskOptions,
+) -> Result<u8> {
+    if casks.is_empty() {
+        return run_formulae(ctx, formulae, formula_mode, options, &mut Queue::default());
+    }
+    if !formulae.is_empty() {
+        // The casks are planned first, so they need the package list that
+        // `run_formulae` would refresh.
+        ferment_core::store::auto_update(&ctx.config);
+        ctx.reload_index();
+    }
+    let mut plan = super::cask::plan(ctx, casks, options, cask_options, cask_mode)?;
+    let code = run_formulae(ctx, formulae, formula_mode, options, &mut plan.downloads)?;
+    Ok(code | plan.install(ctx, options)?)
+}
+
+/// Install formulae. The first batch of bottles that is downloaded takes the
+/// queued cask downloads with it.
+fn run_formulae(
     ctx: &mut Ctx,
     names: &[String],
     mode: Mode,
     options: &InstallOptions,
+    casks: &mut Queue,
 ) -> Result<u8> {
     if names.is_empty() {
         return Ok(0);
@@ -254,7 +285,7 @@ pub(super) fn run_formulae(
             force: options.force || mode == Mode::Reinstall,
             ..options.clone()
         };
-        tap_code = run_tap_formulae(ctx, &taps, &options)?;
+        tap_code = run_tap_formulae(ctx, &taps, &options, casks)?;
         if names.is_empty() {
             return Ok(tap_code);
         }
@@ -311,7 +342,7 @@ pub(super) fn run_formulae(
         }
         return Ok(tap_code);
     }
-    let outcome = install::execute(&config, index, &plan, options)?;
+    let outcome = install::execute(&config, index, &plan, options, casks)?;
     install::print_caveats(&outcome);
     for (name, error) in &outcome.failures {
         ui::error(&format!("{name}: {error:#}"));
@@ -366,10 +397,13 @@ pub fn install(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         trust_named(ctx, &names, cask_only, formula_only)?;
     }
     let (formulae, casks) = split_kinds(ctx, &names, cask_only, formula_only)?;
-    let mut code = run_formulae(ctx, &formulae, Mode::Install, &options)?;
-    if !casks.is_empty() {
-        code |= super::cask::install(ctx, &casks, &options, cask_flags, Mode::Install)?;
-    }
+    let code = run(
+        ctx,
+        (&formulae, Mode::Install),
+        (&casks, Mode::Install),
+        &options,
+        cask_flags,
+    )?;
     // brew's `global_post_install` (Linux `lib/ld.so` and GCC links) runs
     // after any install, not only bottle pours.
     if !options.dry_run {
@@ -407,11 +441,13 @@ pub fn reinstall(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
             bail!("{canonical} is not installed. Run `fm install {canonical}` instead");
         }
     }
-    let mut code = run_formulae(ctx, &formulae, Mode::Reinstall, &options)?;
-    if !casks.is_empty() {
-        code |= super::cask::install(ctx, &casks, &options, cask_flags, Mode::Reinstall)?;
-    }
-    Ok(code)
+    run(
+        ctx,
+        (&formulae, Mode::Reinstall),
+        (&casks, Mode::Reinstall),
+        &options,
+        cask_flags,
+    )
 }
 
 pub fn upgrade(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
@@ -460,13 +496,13 @@ pub fn upgrade(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         }
         split_kinds(ctx, &names, cask_only, formula_only)?
     };
-    let mut code = 0;
-    if !formulae.is_empty() {
-        code |= run_formulae(ctx, &formulae, Mode::Upgrade, &options)?;
-    }
-    if !casks.is_empty() {
-        code |= super::cask::install(ctx, &casks, &options, cask_flags, Mode::Upgrade)?;
-    }
+    let mut code = run(
+        ctx,
+        (&formulae, Mode::Upgrade),
+        (&casks, Mode::Upgrade),
+        &options,
+        cask_flags,
+    )?;
     // brew upgrades itself in `brew update`; ferment's `fm update` only
     // refreshes package data, so a full `fm upgrade` also upgrades ferment.
     if names.is_empty() && !cask_only {
@@ -538,6 +574,7 @@ pub fn fetch(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         &config,
         jobs,
         &staging,
+        std::sync::Arc::new(ferment_core::progress::Bars::start()),
         |job, result| match result {
             Ok(staged) => ui::say(format_args!(
                 "Downloaded to: {}",

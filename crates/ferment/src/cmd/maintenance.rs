@@ -176,10 +176,8 @@ fn stale_downloads(ctx: &Ctx, only: Option<&[String]>, max_age: Option<Duration>
     for entry in entries.flatten() {
         let path = entry.path();
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        // `<file>.<pid>.incomplete`, unless that process still downloads it.
-        if let Some(rest) = file_name.strip_suffix(".incomplete") {
-            let pid = rest.rsplit('.').next().unwrap_or_default();
-            if !ferment_core::install::process_alive(pid) {
+        if file_name.ends_with(".incomplete") {
+            if !ferment_core::partial::Partial::in_use(&ctx.config, &path) {
                 stale.push(path);
             }
             continue;

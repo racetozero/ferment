@@ -3,14 +3,18 @@
 //! Each job streams its HTTP body into a bounded channel. A blocking worker
 //! reads the channel, hashes every byte, copies it into the download cache
 //! and feeds gunzip and tar, so download, verification and extraction overlap
-//! completely. The staged keg is used only if the final sha256 matches.
+//! completely. The staged keg is used only if the final sha256 matches. A
+//! download that stops continues from its partial file (see [`Partial`]).
 
+use crate::cask::fetch::Queue;
 use crate::config::Config;
+use crate::partial::Partial;
+use crate::progress::Bars;
 use crate::unpack::{self, HashingReader, Unpacked};
 use anyhow::{Context as _, Result, anyhow, bail};
 use bytes::Bytes;
 use futures_util::StreamExt as _;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -122,18 +126,31 @@ fn registry_auth() -> Option<String> {
     Some("Bearer QQ==".to_owned())
 }
 
-/// A blocking `Read` over chunks sent from the async download task.
+/// A blocking `Read` over chunks sent from the async download task, which
+/// appends each one to the partial file first.
 struct ChannelReader {
     receiver: tokio::sync::mpsc::Receiver<Result<Bytes, String>>,
     current: Bytes,
+    partial: std::fs::File,
+    /// Why reading stopped. Every later read fails too, so no bytes after a
+    /// lost chunk are appended.
+    failed: Option<String>,
 }
 
 impl Read for ChannelReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while self.current.is_empty() {
+            if let Some(message) = &self.failed {
+                return Err(io::Error::other(message.clone()));
+            }
             match self.receiver.blocking_recv() {
-                Some(Ok(chunk)) => self.current = chunk,
-                Some(Err(message)) => return Err(io::Error::other(message)),
+                Some(Ok(chunk)) => match self.partial.write_all(&chunk) {
+                    Ok(()) => self.current = chunk,
+                    Err(error) => {
+                        self.failed = Some(format!("write to the download cache: {error}"));
+                    }
+                },
+                Some(Err(message)) => self.failed = Some(message),
                 None => return Ok(0),
             }
         }
@@ -271,13 +288,14 @@ fn fetch_cached(config: &Config, job: &BottleJob, staging: &Path) -> Option<Stag
 }
 
 /// Unpack every cached job in parallel without starting the async runtime or
-/// an HTTP client (both cost memory and threads), then download the rest with
-/// `fetch_all`. `on_done` runs on the calling thread for each job; results
-/// come back in job order.
+/// an HTTP client (both cost memory and threads), then download the rest and
+/// the queued casks together. `on_done` runs on the calling thread for each
+/// job; results come back in job order.
 pub fn fetch_all_cached_first(
     config: &Config,
     jobs: Vec<BottleJob>,
     staging: &Path,
+    casks: &mut Queue,
     on_done: impl Fn(&BottleJob, &Result<Staged>),
 ) -> Result<Vec<Result<Staged>>> {
     use rayon::prelude::*;
@@ -300,11 +318,14 @@ pub fn fetch_all_cached_first(
             }
         }
     }
-    if !missing.is_empty() {
+    if !missing.is_empty() || !casks.jobs.is_empty() {
         let runtime = crate::runtime()?;
-        let mut fetched = runtime
-            .block_on(fetch_all(config, missing, staging, &on_done))?
-            .into_iter();
+        let bars = Arc::new(Bars::start());
+        let (fetched, ()) = runtime.block_on(futures_util::future::try_join(
+            fetch_all(config, missing, staging, bars.clone(), &on_done),
+            casks.fetch(config, bars),
+        ))?;
+        let mut fetched = fetched.into_iter();
         for slot in results.iter_mut().filter(|slot| slot.is_none()) {
             *slot = fetched.next();
         }
@@ -321,7 +342,7 @@ async fn fetch_one(
     config: Arc<Config>,
     job: BottleJob,
     staging: PathBuf,
-    bars: Arc<crate::progress::Bars>,
+    bars: Arc<Bars>,
 ) -> Result<Staged> {
     let tab_task = job.manifest.clone().map(|(url, sha, file_name)| {
         let (client, config) = (client.clone(), config.clone());
@@ -388,10 +409,19 @@ async fn fetch_one(
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(250 << attempt)).await;
             }
-            match download_and_unpack(&client, url, &job, &cache_file, &staging, &needles, &bars)
-                .await
+            match download_and_unpack(
+                &client,
+                &config,
+                url,
+                &job,
+                &cache_file,
+                &staging,
+                &needles,
+                &bars,
+            )
+            .await
             {
-                Ok((unpacked, _bytes)) => {
+                Ok(unpacked) => {
                     cache_symlink(&config, &job, &cache_file);
                     let tab = match tab_task {
                         Some(task) => task.await.ok().flatten(),
@@ -420,22 +450,30 @@ enum DownloadError {
     Fatal(anyhow::Error),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_and_unpack(
     client: &reqwest::Client,
+    config: &Config,
     url: &str,
     job: &BottleJob,
     cache_file: &Path,
     staging: &Path,
     needles: &[Vec<u8>],
-    bars: &crate::progress::Bars,
-) -> Result<(Unpacked, u64), DownloadError> {
+    bars: &Bars,
+) -> Result<Unpacked, DownloadError> {
     let mut request = client.get(url);
     if url.contains("ghcr.io")
         && let Some(auth) = registry_auth()
     {
         request = request.header("Authorization", auth);
     }
-    let response = request.send().await.map_err(|error| {
+    let file_name = cache_file
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let partial = Partial::open(config, &file_name, true).map_err(DownloadError::Fatal)?;
+    let (response, have) = partial.send(request).await.map_err(|error| {
         DownloadError::Retry(anyhow!(
             "download {} from {url}: {error}. Check your network or proxy (HTTPS_PROXY)",
             job.name
@@ -451,53 +489,53 @@ async fn download_and_unpack(
         });
     }
 
-    // Per process: two installs of the same bottle must not share it.
-    let mut incomplete = cache_file.as_os_str().to_owned();
-    incomplete.push(format!(".{}.incomplete", std::process::id()));
-    let incomplete = PathBuf::from(incomplete);
-    let copy = std::fs::File::create(&incomplete).map_err(|error| {
-        DownloadError::Fatal(anyhow!("create {}: {error}", incomplete.display()))
+    let open = || -> io::Result<_> { Ok((std::fs::File::open(&partial.path)?, partial.writer()?)) };
+    let (start, writer) = open().map_err(|error| {
+        DownloadError::Fatal(anyhow!("open {}: {error}", partial.path.display()))
     })?;
     let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, String>>(CHANNEL_CHUNKS);
-    let (root, sha, needles_owned, name) = (
+    let (root, sha, needles_owned, name, partial_path) = (
         staging.to_path_buf(),
         job.sha256.clone(),
         needles.to_vec(),
         job.name.clone(),
+        partial.path.clone(),
     );
     // The worker decides what a failure means: a changed file is retried,
-    // anything else (a broken archive, a full disk) is not. A failed stream
-    // is retried below.
-    let worker = tokio::task::spawn_blocking(move || -> Result<(Unpacked, u64), DownloadError> {
+    // anything else (a broken archive, a full disk) is not. Neither can be
+    // continued, so both delete the partial file. A failed stream is retried
+    // below and continues.
+    let worker = tokio::task::spawn_blocking(move || -> Result<Unpacked, DownloadError> {
         let refs: Vec<&[u8]> = needles_owned.iter().map(Vec::as_slice).collect();
-        let mut reader = HashingReader::new(
-            ChannelReader {
-                receiver,
-                current: Bytes::new(),
-            },
-            Some(copy),
-        );
+        let mut reader = HashingReader::new(start.take(have).chain(ChannelReader {
+            receiver,
+            current: Bytes::new(),
+            partial: writer,
+            failed: None,
+        }));
         let unpacked = unpack::untar(
             flate2::read::GzDecoder::new(&mut reader),
             &root,
             &refs,
             true,
         );
-        let bytes = reader.bytes;
-        let (actual, _) = reader
+        let actual = reader
             .finish()
-            .context("finish reading the download")
+            .with_context(|| format!("download {name}"))
             .map_err(DownloadError::Fatal)?;
         if actual != sha {
-            let _ = std::fs::remove_dir_all(root.join(&name));
+            let _ = std::fs::remove_file(&partial_path);
             return Err(DownloadError::Retry(anyhow!(
                 "the download of {name} has sha256 {actual}, expected {sha}. The file was changed in transit; try again, or check your proxy"
             )));
         }
-        Ok((unpacked.map_err(DownloadError::Fatal)?, bytes))
+        unpacked.map_err(|error| {
+            let _ = std::fs::remove_file(&partial_path);
+            DownloadError::Fatal(error)
+        })
     });
 
-    let bar = bars.add(&job.name, response.content_length());
+    let bar = bars.add(&job.name, have, response.content_length());
     let mut stream = response.bytes_stream();
     let mut stream_failed = false;
     while let Some(chunk) = stream.next().await {
@@ -515,27 +553,23 @@ async fn download_and_unpack(
     drop(bar);
     let result = worker
         .await
-        .map_err(|error| DownloadError::Fatal(anyhow!("unpack worker stopped: {error}")))?;
-    let result = result.and_then(|done| {
-        std::fs::rename(&incomplete, cache_file).map_err(|error| {
-            DownloadError::Fatal(anyhow!(
-                "move the download into {}: {error}",
-                cache_file.display()
-            ))
-        })?;
-        Ok(done)
-    });
-    match result {
-        Ok(done) => Ok(done),
-        Err(error) => {
-            let _ = std::fs::remove_file(&incomplete);
-            let _ = std::fs::remove_dir_all(staging.join(&job.name));
-            Err(match error {
-                DownloadError::Fatal(error) if stream_failed => DownloadError::Retry(error),
-                other => other,
-            })
+        .map_err(|error| DownloadError::Fatal(anyhow!("unpack worker stopped: {error}")))?
+        .and_then(|unpacked| {
+            std::fs::rename(&partial.path, cache_file).map_err(|error| {
+                DownloadError::Fatal(anyhow!(
+                    "move the download into {}: {error}",
+                    cache_file.display()
+                ))
+            })?;
+            Ok(unpacked)
+        });
+    result.map_err(|error| {
+        let _ = std::fs::remove_dir_all(staging.join(&job.name));
+        match error {
+            DownloadError::Fatal(error) if stream_failed => DownloadError::Retry(error),
+            other => other,
         }
-    }
+    })
 }
 
 /// Fetch every job concurrently. `on_done` runs on the async thread as each
@@ -544,12 +578,12 @@ pub async fn fetch_all(
     config: &Config,
     jobs: Vec<BottleJob>,
     staging: &Path,
+    bars: Arc<Bars>,
     on_done: impl Fn(&BottleJob, &Result<Staged>),
 ) -> Result<Vec<Result<Staged>>> {
     let client = crate::http::client()?;
     let config = Arc::new(config.clone());
     let semaphore = Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
-    let bars = Arc::new(crate::progress::Bars::start());
     let mut tasks = futures_util::stream::FuturesUnordered::new();
     for (position, job) in jobs.iter().cloned().enumerate() {
         let (client, config, staging, semaphore, bars) = (
