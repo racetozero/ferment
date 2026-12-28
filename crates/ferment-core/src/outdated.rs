@@ -7,8 +7,7 @@
 //! HEAD keg keeps the formula current (checking HEAD needs a fetch). A
 //! disabled formula is never outdated. A cask is outdated when its
 //! installed version differs from the index's, except for `version :latest`
-//! casks (only with `--greedy`, and ferment cannot compare download
-//! checksums offline, so they are never reported), `auto_updates` casks
+//! casks (candidates with `--greedy` or `--greedy-latest`), `auto_updates` casks
 //! with one app (only when the app is older than the index's version, also
 //! with `--greedy`), and other `auto_updates` casks (only with
 //! `--greedy`/`--greedy-auto-updates`).
@@ -396,6 +395,27 @@ pub fn bundle_outdated(
     build_comparisons.contains(&Ordering::Less)
 }
 
+/// Shared by `outdated` and the upgrade planner. Neither downloads a cask to
+/// check it. For `:latest`, the upgrade compares checksums after fetching.
+/// Read the app and receipt only for versioned, self-updating casks.
+pub(crate) fn cask_candidate(
+    flags: u32,
+    installed: &str,
+    current: &str,
+    greedy: Greedy,
+    check_auto_updates: impl FnOnce(bool) -> bool,
+) -> bool {
+    if flags & cask_flags::DISABLED != 0 || current.is_empty() {
+        return false;
+    }
+    if flags & cask_flags::VERSION_LATEST != 0 || current == "latest" {
+        return greedy.all || greedy.latest;
+    }
+    installed != current
+        && (flags & cask_flags::AUTO_UPDATES == 0
+            || check_auto_updates(greedy.all || greedy.auto_updates))
+}
+
 /// The outdated entry of an installed cask, or `None` when current.
 pub fn cask(
     index: &Index,
@@ -404,14 +424,8 @@ pub fn cask(
     greedy: Greedy,
 ) -> Option<Outdated> {
     let flags = index.cask_flags(id);
-    if flags & cask_flags::DISABLED != 0 || flags & cask_flags::VERSION_LATEST != 0 {
-        return None;
-    }
     let current = index.cask_version(id);
-    if installed.version == current {
-        return None;
-    }
-    let outdated = flags & cask_flags::AUTO_UPDATES == 0 || {
+    let outdated = cask_candidate(flags, &installed.version, current, greedy, |greedy_auto| {
         let raw_artifacts = index
             .cask_record(id)
             .map(|record| record.raw_artifacts)
@@ -427,9 +441,9 @@ pub fn cask(
             metadata,
             &installed.version,
             current,
-            greedy.all || greedy.auto_updates,
+            greedy_auto,
         )
-    };
+    });
     outdated.then(|| Outdated {
         name: installed.token.clone(),
         installed_versions: vec![installed.version.clone()],
