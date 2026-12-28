@@ -1,4 +1,4 @@
-//! One shared HTTP client.
+//! The HTTP clients.
 //!
 //! TLS uses rustls with `rustls-platform-verifier`, which asks the operating
 //! system to verify certificates. That trusts roots installed by an MDM
@@ -53,10 +53,21 @@ pub(crate) fn extra_certificates() -> Vec<reqwest::Certificate> {
     extra
 }
 
-/// Build the client every network operation shares, so connections and TLS
-/// sessions are reused across bottles from the same host.
+/// The client for small requests. HTTP/2 puts parallel requests to one host on
+/// one connection.
 pub fn client() -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
+    build(reqwest::Client::builder())
+}
+
+/// The client for bottles and casks. HTTP/1.1 gives each parallel download its
+/// own connection, as in brew, so one slow connection does not hold back the
+/// others.
+pub fn download_client() -> Result<reqwest::Client> {
+    build(reqwest::Client::builder().http1_only())
+}
+
+fn build(builder: reqwest::ClientBuilder) -> Result<reqwest::Client> {
+    let mut builder = builder
         .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(60))

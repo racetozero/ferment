@@ -519,7 +519,7 @@ pub async fn fetch_all(
     bars: Arc<Bars>,
     on_done: impl Fn(&FetchJob, &Result<Fetched>),
 ) -> Result<Vec<Result<Fetched>>> {
-    let client = crate::http::client()?;
+    let client = crate::http::download_client()?;
     let config = Arc::new(config.clone());
     let semaphore = Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
     let mut tasks = futures_util::stream::FuturesUnordered::new();

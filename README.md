@@ -314,8 +314,9 @@ dependencies.
   signature once, and writes a compact binary index. A command reads only the
   tables it needs and parses one record. There is no Ruby start-up and no
   JSON tree.
-- **Download, verify, and unpack in one pass.** Bottles stream over HTTP/2.
-  ferment hashes, inflates, and writes each chunk while the rest arrives.
+- **Download, verify, and unpack in one pass.** Each bottle downloads on its
+  own connection, so a slow one does not hold back the others. ferment hashes,
+  inflates, and writes each chunk while the rest arrives.
   Small files go to writer threads through one 8 MiB queue that all bottles
   share, so memory does not grow with bottle size. llvm@21 unpacks 1.4 GB in
   20 MB of memory.

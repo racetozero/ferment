@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 /// The GitHub Packages registry that hosts homebrew/core bottles.
 pub const DEFAULT_BOTTLE_DOMAIN: &str = "https://ghcr.io/v2/homebrew/core";
-/// Concurrent downloads. HTTP/2 multiplexes them over one connection per host.
+/// Concurrent downloads, each on its own connection.
 const CONCURRENCY: usize = 16;
 /// Chunks buffered between the network task and the unpacking worker.
 const CHANNEL_CHUNKS: usize = 32;
@@ -581,7 +581,7 @@ pub async fn fetch_all(
     bars: Arc<Bars>,
     on_done: impl Fn(&BottleJob, &Result<Staged>),
 ) -> Result<Vec<Result<Staged>>> {
-    let client = crate::http::client()?;
+    let client = crate::http::download_client()?;
     let config = Arc::new(config.clone());
     let semaphore = Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
     let mut tasks = futures_util::stream::FuturesUnordered::new();
