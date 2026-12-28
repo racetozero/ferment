@@ -207,10 +207,13 @@ Install, check, list, write or clean up the packages of a Brewfile.",
     ),
     (
         &["self-update", "selfupdate"],
-        "Usage: fm self-update [--check] [--version X.Y.Z]
+        "Usage: fm self-update [--check [--json]] [--version X.Y.Z]
 
 Replace fm with the newest release (or the given one), after checking its
-SHA-256. A Homebrew-managed fm is upgraded with `fm upgrade` instead.",
+SHA-256. A Homebrew-managed fm is upgraded with `fm upgrade` instead.
+
+      --check   Check without installing. Exit 1 if a newer version is available.
+      --json    With --check, print current_version, target_version and update_available.",
     ),
     (
         &["tui"],
