@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+# A newer commit on the same branch or PR cancels the run of the older one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
