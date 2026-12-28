@@ -76,7 +76,9 @@ pub fn outdated(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         }
         if only.casks() {
             for cask in installed::casks(&paths) {
-                if let Some(id) = index.cask_id(&cask.token) {
+                if ferment_core::cask::state::third_party_tap(&paths, &cask.token).is_none()
+                    && let Some(id) = index.cask_id(&cask.token)
+                {
                     casks.push((cask, id));
                 }
             }

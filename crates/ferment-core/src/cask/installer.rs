@@ -166,7 +166,7 @@ impl Prepared {
         }
         if self.record.is_deprecated() {
             ui::warn(&format!(
-                "{token} has been deprecated because it {}!",
+                "{token} has been deprecated because it {}.",
                 reason_text(self.record.deprecate_args.as_ref())
             ));
         }
@@ -608,7 +608,7 @@ pub fn install(
             } else {
                 String::new()
             };
-            crate::ui::say(format_args!("{badge}{token} was successfully {verb}!"));
+            crate::ui::say(format_args!("{badge}{token} was successfully {verb}."));
             Ok(())
         }
         (Err(error), previous) => {
@@ -848,10 +848,12 @@ pub fn uninstall(
     }
     let version = installed.unwrap_or_default();
     let receipt = state::read_receipt(paths, token);
-    let list = match receipt
-        .as_ref()
-        .and_then(state::receipt_artifacts)
+    let recorded = receipt.as_ref().and_then(state::receipt_artifacts);
+    let list = match recorded
+        .clone()
+        .filter(|list| !list.is_empty())
         .or(fallback)
+        .or(recorded)
     {
         Some(list) => list,
         None => {
@@ -956,9 +958,14 @@ pub fn outdated(
         if tokens.is_some() && !named {
             continue;
         }
-        let id = index
-            .cask_id(&token)
-            .or_else(|| index.cask_rename(&token).and_then(|new| index.cask_id(new)));
+        // A tap can use the token, or an old token, of a homebrew/cask cask.
+        let id = if state::third_party_tap(&config.paths, &token).is_some() {
+            None
+        } else {
+            index
+                .cask_id(&token)
+                .or_else(|| index.cask_rename(&token).and_then(|new| index.cask_id(new)))
+        };
         // A cask from a third-party tap: its receipt names the tap, and the
         // tap's Ruby file gives the current version.
         let (flags, current, install_name, tap_artifacts) = match id {

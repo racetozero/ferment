@@ -189,6 +189,31 @@ mod human {
         Some(lines.join("\n"))
     }
 
+    /// The conflicts with installed packages, or without any, all of them.
+    fn conflicts_section(mut all: Vec<String>, mut installed: Vec<String>) -> Option<String> {
+        all.sort();
+        installed.sort();
+        if !installed.is_empty() {
+            Some(format!(
+                "Conflicts with installed:\n  {}",
+                installed.join("\n  ")
+            ))
+        } else if !all.is_empty() {
+            Some(format!("Conflicts with:\n  {}", all.join("\n  ")))
+        } else {
+            None
+        }
+    }
+
+    fn installation_status(on_request: bool) -> String {
+        if on_request {
+            "Installed (on request)"
+        } else {
+            "Installed (as dependency)"
+        }
+        .to_owned()
+    }
+
     /// Installed kegs of the formula and of its versioned siblings and
     /// unversioned parent, newest family member first (brew's
     /// `installed_section_rows`, non-verbose).
@@ -263,24 +288,6 @@ mod human {
         rows
     }
 
-    fn keg_only_text(name: &str, prefix: &str, args: &[Value]) -> String {
-        let reason = args.first().and_then(Value::as_str).unwrap_or("");
-        let explanation = args.get(1).and_then(Value::as_str).unwrap_or("");
-        let because = if !explanation.is_empty() {
-            explanation.trim().to_owned()
-        } else {
-            match reason {
-                ":versioned_formula" => "this is an alternate version of another formula".to_owned(),
-                ":provided_by_macos" => "macOS already provides this software and installing another version in\nparallel can cause all kinds of trouble".to_owned(),
-                ":shadowed_by_macos" => "macOS provides similar software and installing this software in\nparallel can cause all kinds of trouble".to_owned(),
-                other => other.strip_prefix('\\').unwrap_or(other).trim_start_matches(':').to_owned(),
-            }
-        };
-        format!(
-            "{name} is keg-only, which means it was not symlinked into {prefix},\nbecause {because}.\n"
-        )
-    }
-
     /// The service part of the caveats (`Caveats#service_caveats`).
     fn service_caveats(json: &Value, name: &str) -> Option<String> {
         let service = json
@@ -331,9 +338,9 @@ mod human {
                         .collect()
                 })
                 .unwrap_or_default();
-            lines.push(
-                "Or, if you don't want/need a background service you can just run:".to_owned(),
-            );
+            lines.push(format!(
+                "To start {name} without a background service, run:"
+            ));
             lines.push(format!("  {env}{run}"));
         }
         Some(lines.join("\n") + "\n")
@@ -396,7 +403,11 @@ mod human {
         };
         title.push_str(&term::lifecycle_suffix(state.deprecated, state.disabled));
         // Only the name is the headline; the versions follow it unstyled.
-        let mut heading = format!("{}: {}", term::oh1_title(&title), versions.join(", "));
+        let mut heading = format!(
+            "{}: {} (Formula)",
+            term::oh1_title(&title),
+            versions.join(", ")
+        );
         if get("keg_only") == Some(&Value::Bool(true)) {
             heading.push_str(" [keg-only]");
         }
@@ -450,25 +461,9 @@ mod human {
             }
             conflicts.push(line);
         }
-        conflicts.sort();
-        installed_conflicts.sort();
-        if !installed_conflicts.is_empty() {
-            lines.push(format!(
-                "Conflicts with installed:\n  {}",
-                installed_conflicts.join("\n  ")
-            ));
-        } else if !conflicts.is_empty() {
-            lines.push(format!("Conflicts with:\n  {}", conflicts.join("\n  ")));
-        }
+        lines.extend(conflicts_section(conflicts, installed_conflicts));
         match &rack {
-            Some(rack) => lines.push(
-                if rack.on_request() {
-                    "Installed (on request)"
-                } else {
-                    "Installed (as dependency)"
-                }
-                .to_owned(),
-            ),
+            Some(rack) => lines.push(installation_status(rack.on_request())),
             None => lines.push("Not installed".to_owned()),
         }
         let source = get("ruby_source_path")
@@ -688,12 +683,12 @@ mod human {
         let linked = rack.as_ref().is_some_and(|rack| rack.linked.is_some());
         if keg_only
             && !linked
-            && let Some(args) = record.get("keg_only_args").and_then(Value::as_array)
+            && let Some(reason) = index.formula_record(id)?.keg_only_reason()
         {
-            caveats.push(keg_only_text(
-                name,
-                &paths.prefix.display().to_string(),
-                args,
+            caveats.push(format!(
+                "{name} is keg-only because {}.\nIt is not symlinked into {} by default.\n",
+                reason.trim_end_matches('.'),
+                paths.prefix.display()
             ));
         }
         if let Some(service) = service_caveats(&json, name) {
@@ -711,19 +706,41 @@ mod human {
 
     fn cask_info(ctx: &mut Ctx, id: CaskId, out: &mut dyn std::io::Write) -> Result<()> {
         let config = ctx.config.clone();
-        let paths = config.paths.clone();
         let index = ctx.index()?;
-        let token = index.cask_token(id);
         let record: Value = serde_json::from_slice(&index.cask_json(id)?)?;
         let json = json::cask(&config, index, id)?;
+        print_cask(ctx, &record, &json, None, out)
+    }
+
+    /// The text for a cask, given its record and its `--json=v2` object.
+    /// `tap` is its third-party tap.
+    fn print_cask(
+        ctx: &mut Ctx,
+        record: &Value,
+        json: &Value,
+        tap: Option<&ferment_core::tap::TapName>,
+        out: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        let config = ctx.config.clone();
+        let paths = config.paths.clone();
+        let index = ctx.index()?;
         let get = |key: &str| json.get(key);
-        let installed = InstalledCask::read(&paths, token);
+        let token = get("token").and_then(Value::as_str).unwrap_or("");
+        let full_name = match tap {
+            Some(tap) => format!("{}/{token}", tap.full()),
+            None => token.to_owned(),
+        };
+        let from_tap = |token: &str| {
+            ferment_core::cask::state::third_party_tap(&paths, token).as_deref()
+                == tap.map(|tap| tap.full()).as_deref()
+        };
+        let installed = InstalledCask::read(&paths, token).filter(|_| from_tap(token));
         let outdated = get("outdated") == Some(&Value::Bool(true));
-        let state = Lifecycle::from_record(&record);
+        let state = Lifecycle::from_record(record);
         let mut name = match &installed {
-            None => term::pretty_unmarked(token),
-            Some(_) if outdated => term::pretty_upgradable(token),
-            Some(_) => term::pretty_installed(token),
+            None => term::pretty_unmarked(&full_name),
+            Some(_) if outdated => term::pretty_upgradable(&full_name),
+            Some(_) => term::pretty_installed(&full_name),
         };
         name.push_str(&term::lifecycle_suffix(state.deprecated, state.disabled));
         let names: Vec<&str> = get("name")
@@ -745,6 +762,7 @@ mod human {
         if get("auto_updates") == Some(&Value::Bool(true)) {
             heading.push_str(" (auto updates)");
         }
+        heading.push_str(" (Cask)");
         let mut lines = vec![heading];
         if let Some(desc) = get("desc").and_then(Value::as_str) {
             lines.push(desc.to_owned());
@@ -752,9 +770,23 @@ mod human {
         if let Some(homepage) = get("homepage").and_then(Value::as_str) {
             lines.push(term::url(homepage));
         }
-        if let Some(message) = lifecycle_message(&record, &state, CASK_REASONS) {
+        if let Some(message) = lifecycle_message(record, &state, CASK_REASONS) {
             lines.push(message);
         }
+        let conflicts: Vec<String> = get("conflicts_with")
+            .and_then(|conflicts| conflicts.get("cask"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let installed_conflicts = conflicts
+            .iter()
+            .filter(|other| InstalledCask::read(&paths, other).is_some())
+            .cloned()
+            .collect();
+        lines.extend(conflicts_section(conflicts, installed_conflicts));
         lines.push(match &installed {
             None => "Not installed".to_owned(),
             Some(cask) => {
@@ -764,23 +796,20 @@ mod human {
                         receipt.get("installed_on_request").and_then(Value::as_bool)
                     })
                     .unwrap_or(false);
-                if on_request {
-                    "Installed (on request)"
-                } else {
-                    "Installed (as dependency)"
-                }
-                .to_owned()
+                installation_status(on_request)
             }
         });
         let source = get("ruby_source_path")
             .and_then(Value::as_str)
             .unwrap_or("");
-        lines.push(format!(
-            "From: {}",
-            term::url(&format!(
-                "https://github.com/Homebrew/homebrew-cask/blob/HEAD/{source}"
-            ))
-        ));
+        let source = match tap {
+            Some(tap) => {
+                lines.push(format!("Tap: {}", tap.full()));
+                tap_source(&paths, tap, token, source, true)
+            }
+            None => format!("https://github.com/Homebrew/homebrew-cask/blob/HEAD/{source}"),
+        };
+        lines.push(format!("From: {}", term::url(&source)));
         if term::stdout_is_tty()
             && let Some(pinned) = installed.as_ref().and_then(|cask| cask.pinned.clone())
         {
@@ -795,34 +824,51 @@ mod human {
             }
             let staged = cask.staged_path(&paths);
             let size = if staged.exists() {
-                format!(
-                    "({})",
-                    ferment_core::cellar::disk_size(installed::disk_usage(&staged).1)
-                )
+                // Each entry on its own, so a link to an app counts the app.
+                let bytes = std::fs::read_dir(&staged)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| installed::disk_usage(&entry.path()).1)
+                    .sum();
+                format!("({})", ferment_core::cellar::disk_size(bytes))
             } else {
                 String::new()
             };
-            let other_outdated = index.cask_id(&cask.token).is_some_and(|other| {
-                ferment_core::outdated::cask(
-                    index,
-                    &cask,
-                    other,
-                    ferment_core::outdated::Greedy::default(),
-                )
-                .is_some()
-            });
-            let latest = index
+            // The cask itself, or a sibling from the package index.
+            let own = cask.token == token && from_tap(token);
+            let sibling = index
                 .cask_id(&cask.token)
-                .map(|other| index.cask_version(other).to_owned())
-                .unwrap_or_default();
+                .filter(|_| !own && from_tap(&cask.token));
+            let other_outdated = if own {
+                outdated
+            } else {
+                sibling.is_some_and(|other| {
+                    ferment_core::outdated::cask(
+                        index,
+                        &cask,
+                        other,
+                        ferment_core::outdated::Greedy::default(),
+                    )
+                    .is_some()
+                })
+            };
+            let latest = match sibling {
+                Some(other) => index.cask_version(other).to_owned(),
+                None => version.to_owned(),
+            };
             let mut version = cask.version.clone();
             if other_outdated && latest != version {
                 version = format!("{version} → {latest}");
             }
+            let shown = match ferment_core::cask::state::third_party_tap(&paths, &cask.token) {
+                Some(tap) => format!("{tap}/{}", cask.token),
+                None => cask.token.clone(),
+            };
             let name = if other_outdated {
-                term::pretty_upgradable(&cask.token)
+                term::pretty_upgradable(&shown)
             } else {
-                term::pretty_installed(&cask.token)
+                term::pretty_installed(&shown)
             };
             rows.push(Row {
                 name,
@@ -1134,14 +1180,45 @@ mod human {
     }
 
     /// `info user/repo/name`: brew's main lines for a tap formula or cask.
+    /// Where a tap package's Ruby file is: on GitHub, else on disk.
+    fn tap_source(
+        paths: &Paths,
+        tap: &ferment_core::tap::TapName,
+        name: &str,
+        recorded: &str,
+        cask: bool,
+    ) -> String {
+        let root = tap.path(paths);
+        let relative = if !cask {
+            recorded.to_owned()
+        } else {
+            ferment_core::tap::find_cask_file(paths, tap, name)
+                .and_then(|file| {
+                    let file = file.strip_prefix(&root).ok()?;
+                    Some(file.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| recorded.to_owned())
+        };
+        match tap.remote().strip_prefix("https://github.com/") {
+            Some(repository) => format!(
+                "https://github.com/{}/blob/HEAD/{relative}",
+                repository.trim_end_matches(".git")
+            ),
+            None => root.join(relative).display().to_string(),
+        }
+    }
+
     fn tap_info(ctx: &mut Ctx, full: &str, only: Only, out: &mut dyn std::io::Write) -> Result<()> {
         let config = ctx.config.clone();
-        let (object, kind) = match super::tap_package(&config, full, only)? {
-            super::TapPackage::Formula(formula) => {
-                (json::tap_formula(&config, &formula), "formula")
+        let (tap, _) =
+            ferment_core::tap::split_full_name(full).unwrap_or_else(|| unreachable!("tap name"));
+        let object = match super::tap_package(&config, full, only)? {
+            super::TapPackage::Formula(formula) => json::tap_formula(&config, &formula),
+            super::TapPackage::Cask { record, object } => {
+                return print_cask(ctx, &record, &object, Some(&tap), out);
             }
-            super::TapPackage::Cask(object) => (object, "cask"),
         };
+        let paths = &config.paths;
         let text = |key: &str| object.get(key).and_then(Value::as_str).unwrap_or("");
         let list = |value: Option<&Value>| -> Vec<String> {
             value
@@ -1151,111 +1228,78 @@ mod human {
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect()
         };
-        if kind == "formula" {
-            let mut flags = Vec::new();
-            if object.pointer("/versions/bottle") == Some(&Value::Bool(true)) {
-                flags.push("bottled");
-            }
-            let flags = if flags.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", flags.join(", "))
-            };
-            let head = if object
-                .pointer("/versions/head")
-                .is_some_and(|v| !v.is_null())
-            {
-                ", HEAD"
-            } else {
-                ""
-            };
-            writeln!(
-                out,
-                "{}",
-                term::ohai_title(&format!(
-                    "{}: stable {}{flags}{head}",
-                    text("full_name"),
-                    object
-                        .pointer("/versions/stable")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                ))
-            )?;
-        } else {
-            writeln!(
-                out,
-                "{}",
-                term::ohai_title(&format!("{}: {}", text("full_token"), text("version")))
-            )?;
-            let names = list(object.get("name"));
-            if !names.is_empty() {
-                writeln!(out, "{}", names.join(", "))?;
-            }
-        }
-        for line in [text("desc"), text("homepage")] {
-            if !line.is_empty() {
-                writeln!(out, "{line}")?;
-            }
-        }
-        let paths = &config.paths;
-        if kind == "formula" {
-            let kegs = object
-                .get("installed")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if kegs.is_empty() {
-                writeln!(out, "Not installed")?;
-            } else {
-                writeln!(out, "Installed")?;
-                let linked = object.get("linked_keg").and_then(Value::as_str);
-                for keg in &kegs {
-                    let version = keg.get("version").and_then(Value::as_str).unwrap_or("");
-                    let path = paths.cellar.join(text("name")).join(version);
-                    let mark = if Some(version) == linked { " *" } else { "" };
-                    writeln!(out, "{} ({}){mark}", path.display(), installed::abv(&path))?;
-                }
-            }
-        } else if let Some(version) = object.get("installed").and_then(Value::as_str) {
-            writeln!(out, "Installed")?;
-            writeln!(
-                out,
-                "{}",
-                paths.caskroom.join(text("token")).join(version).display()
-            )?;
-        } else {
-            writeln!(out, "Not installed")?;
-        }
-        let (tap, _) =
-            ferment_core::tap::split_full_name(full).unwrap_or_else(|| unreachable!("tap name"));
-        let source = text("ruby_source_path");
-        let from = if kind == "cask" && source.is_empty() {
-            String::new()
-        } else if tap.remote().starts_with("https://github.com/") {
-            format!(
-                "{}/blob/HEAD/{source}",
-                tap.remote().trim_end_matches(".git")
-            )
-        } else {
-            tap.path(paths).join(source).display().to_string()
+        let full_name = format!("{}/{}", tap.full(), text("name"));
+        let rack =
+            Rack::read(paths, text("name")).filter(|rack| rack.tap() == Some(tap.full().as_str()));
+        let outdated = object.get("outdated") == Some(&Value::Bool(true));
+        let name = match &rack {
+            None => term::pretty_unmarked(&full_name),
+            Some(_) if outdated => term::pretty_upgradable(&full_name),
+            Some(_) => term::pretty_installed(&full_name),
         };
-        if !from.is_empty() {
-            writeln!(out, "From: {from}")?;
+        let stable = object
+            .pointer("/versions/stable")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut versions = format!("stable {stable}");
+        if object.pointer("/versions/bottle") == Some(&Value::Bool(true)) {
+            versions.push_str(" (bottled)");
         }
-        if kind == "formula" {
-            if !text("license").is_empty() {
-                writeln!(out, "License: {}", text("license"))?;
+        if object
+            .pointer("/versions/head")
+            .is_some_and(|v| !v.is_null())
+        {
+            versions.push_str(", HEAD");
+        }
+        if let Some(rack) = rack.as_ref().filter(|_| outdated) {
+            versions = format!("{} → {versions}", rack.current().version);
+        }
+        let mut lines = vec![format!("{}: {versions} (Formula)", term::oh1_title(&name))];
+        for line in [text("desc").to_owned(), term::url(text("homepage"))] {
+            if !line.is_empty() {
+                lines.push(line);
             }
-            let build = list(object.get("build_dependencies"));
-            let required = list(object.get("dependencies"));
-            if !build.is_empty() || !required.is_empty() {
-                writeln!(out, "{}", term::ohai_title("Dependencies"))?;
-                if !build.is_empty() {
-                    writeln!(out, "Build: {}", build.join(", "))?;
-                }
-                if !required.is_empty() {
-                    writeln!(out, "Required: {}", required.join(", "))?;
-                }
+        }
+        lines.push(match &rack {
+            Some(rack) => installation_status(rack.on_request()),
+            None => "Not installed".to_owned(),
+        });
+        lines.push(format!("Tap: {}", tap.full()));
+        let source = tap_source(paths, &tap, text("name"), text("ruby_source_path"), false);
+        lines.push(format!("From: {}", term::url(&source)));
+        if !text("license").is_empty() {
+            lines.push(format!("License: {}", text("license")));
+        }
+        if let Some(rack) = &rack {
+            let rows: Vec<Row> = rack
+                .kegs
+                .iter()
+                .rev()
+                .enumerate()
+                .filter(|(position, keg)| *position == 0 || rack.is_linked(keg))
+                .map(|(position, keg)| Row {
+                    name: name.clone(),
+                    version: if position == 0 && outdated {
+                        format!("{} → {stable}", keg.version)
+                    } else {
+                        keg.version.clone()
+                    },
+                    size: format!("({})", installed::abv(&keg.path)),
+                    linked: rack.is_linked(keg),
+                })
+                .collect();
+            lines.extend(versions_section(&rows));
+        }
+        writeln!(out, "{}", lines.join("\n"))?;
+        let build = list(object.get("build_dependencies"));
+        let required = list(object.get("dependencies"));
+        if !build.is_empty() || !required.is_empty() {
+            writeln!(out, "{}", term::ohai_title("Dependencies"))?;
+            if !build.is_empty() {
+                writeln!(out, "Build: {}", build.join(", "))?;
+            }
+            if !required.is_empty() {
+                writeln!(out, "Required: {}", required.join(", "))?;
             }
         }
         if !text("caveats").is_empty() {
@@ -1407,7 +1451,11 @@ pub fn info(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
 enum TapPackage {
     Formula(Box<ferment_core::tap::TapFormula>),
     /// The cask's `info --json=v2` object.
-    Cask(serde_json::Value),
+    Cask {
+        record: serde_json::Value,
+        /// Its `--json=v2` object.
+        object: serde_json::Value,
+    },
 }
 
 /// Load `user/repo/name` as a formula, or as a cask when `--cask` is given
@@ -1430,10 +1478,9 @@ fn tap_package(
     };
     if cask {
         let (token, bytes) = ferment_core::tap::load_cask_json(config, full, true)?;
-        let record = serde_json::from_slice(&bytes)?;
-        return Ok(TapPackage::Cask(json::tap_cask(
-            config, &tap, &token, record,
-        )));
+        let record: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let object = json::tap_cask(config, &tap, &token, record.clone());
+        return Ok(TapPackage::Cask { record, object });
     }
     let formula = ferment_core::tap::load_formula(config, full, true)?;
     Ok(TapPackage::Formula(Box::new(formula)))
@@ -1501,7 +1548,7 @@ fn print_json(
                     Ok(TapPackage::Formula(formula)) => {
                         formulae.push(json::tap_formula(&config, &formula));
                     }
-                    Ok(TapPackage::Cask(object)) => casks.push(object),
+                    Ok(TapPackage::Cask { object, .. }) => casks.push(object),
                     Err(error) => return Err(error),
                 }
                 continue;
@@ -1514,7 +1561,9 @@ fn print_json(
                         && let Some(full) =
                             ferment_core::cask::state::installed_tap_full_name(&paths, name)
                     {
-                        if let TapPackage::Cask(object) = tap_package(&config, &full, Only::Cask)? {
+                        if let TapPackage::Cask { object, .. } =
+                            tap_package(&config, &full, Only::Cask)?
+                        {
                             casks.push(object);
                         }
                         continue;

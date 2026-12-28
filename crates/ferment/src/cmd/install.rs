@@ -425,7 +425,9 @@ pub fn reinstall(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
     if !options.dry_run {
         trust_named(ctx, &names, cask_only, formula_only)?;
     }
-    let (formulae, casks) = split_kinds(ctx, &names, cask_only, formula_only)?;
+    let (mut formulae, casks) = split_kinds(ctx, &names, cask_only, formula_only)?;
+    let mut code = 0;
+    let mut pinned: Vec<String> = Vec::new();
     for name in &formulae {
         let canonical = ctx
             .index()?
@@ -440,14 +442,23 @@ pub fn reinstall(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         if cellar::kegs(&ctx.config.paths, rack).is_empty() {
             bail!("{canonical} is not installed. Run `fm install {canonical}` instead");
         }
+        if cellar::pinned_version(&ctx.config.paths, rack).is_some() {
+            ui::error(&format!(
+                "{canonical} is pinned. You must unpin it to reinstall."
+            ));
+            pinned.push(name.clone());
+            code = 1;
+        }
     }
-    run(
-        ctx,
-        (&formulae, Mode::Reinstall),
-        (&casks, Mode::Reinstall),
-        &options,
-        cask_flags,
-    )
+    formulae.retain(|name| !pinned.contains(name));
+    Ok(code
+        | run(
+            ctx,
+            (&formulae, Mode::Reinstall),
+            (&casks, Mode::Reinstall),
+            &options,
+            cask_flags,
+        )?)
 }
 
 pub fn upgrade(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
@@ -576,7 +587,7 @@ pub fn fetch(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         &staging,
         std::sync::Arc::new(ferment_core::progress::Bars::start()),
         |job, result| match result {
-            Ok(staged) => ui::say(format_args!(
+            Ok(staged) => ui::say_download(format_args!(
                 "Downloaded to: {}",
                 staged.cache_path.display()
             )),

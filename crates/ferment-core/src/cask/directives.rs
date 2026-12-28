@@ -232,7 +232,7 @@ fn run_directive(
                         format!(" ({error})")
                     };
                     ui::warn(&format!(
-                        "Application '{id}' did not quit{reason}. Quit it yourself and run the command again, or enable Automation access for your terminal in \"System Settings → Privacy & Security → Automation\"."
+                        "Application '{id}' did not quit{reason}. Quit it yourself and run the command again."
                     ));
                 } else {
                     crate::ui::say(format_args!("Application '{id}' quit successfully."));

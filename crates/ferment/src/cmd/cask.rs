@@ -186,9 +186,9 @@ pub fn fetch_casks(ctx: &mut Ctx, tokens: &[String], force: bool) -> Result<u8> 
                 Ok(_) if options.quiet => {}
                 Ok(file) => {
                     if !file.from_cache {
-                        ui::say(format_args!("Downloaded to: {}", file.path.display()));
+                        ui::say_download(format_args!("Downloaded to: {}", file.path.display()));
                     }
-                    ui::say(format_args!("SHA-256: {}", file.sha256));
+                    ui::say_download(format_args!("SHA-256: {}", file.sha256));
                 }
                 Err(error) => ui::error(&format!("{}: {error:#}", job.token)),
             },
@@ -196,6 +196,18 @@ pub fn fetch_casks(ctx: &mut Ctx, tokens: &[String], force: bool) -> Result<u8> 
         failed |= results.iter().any(Result::is_err);
     }
     Ok(u8::from(failed))
+}
+
+/// Why the cask cannot be installed next to an installed one.
+fn conflict(paths: &ferment_core::config::Paths, prepared: &Prepared) -> Option<String> {
+    let other = prepared
+        .conflicts()
+        .into_iter()
+        .find(|other| state::installed_version(paths, other).is_some())?;
+    Some(format!(
+        "Cask '{}' conflicts with '{other}'. Uninstall it first with `fm uninstall --cask {other}`",
+        prepared.token
+    ))
 }
 
 /// One cask to install, with its action and whether it was named.
@@ -293,6 +305,17 @@ pub fn plan(
                 }
             }
             let installed = state::installed_version(&paths, &canonical);
+            if mode == Mode::Reinstall
+                && installed.is_some()
+                && state::is_pinned(&paths, &canonical)
+            {
+                ui::error(&format!(
+                    "{canonical} is pinned. You must unpin it to reinstall."
+                ));
+                code = 1;
+                seen.push(canonical);
+                continue;
+            }
             let current = prepared.version().to_owned();
             let action = match (mode, &installed) {
                 (_, Some(_)) if !named => None,
@@ -351,14 +374,8 @@ pub fn plan(
                 code = 1;
                 continue;
             }
-            if let Some(conflict) = prepared
-                .conflicts()
-                .into_iter()
-                .find(|other| state::installed_version(&paths, other).is_some())
-            {
-                ui::error(&format!(
-                    "Cask '{canonical}' conflicts with '{conflict}'. Uninstall it first with `fm uninstall --cask {conflict}`"
-                ));
+            if let Some(conflict) = conflict(&paths, &prepared) {
+                ui::error(&conflict);
                 code = 1;
                 continue;
             }
@@ -534,7 +551,7 @@ impl Plan {
                     .iter()
                     .map(|job| job.token.as_str())
                     .collect();
-                ui::ohai(&format!("Fetching downloads for: {}", names.join(", ")));
+                ui::ohai_download(&format!("Fetching downloads for: {}", names.join(", ")));
             }
             let bars = std::sync::Arc::new(ferment_core::progress::Bars::start());
             ferment_core::runtime()?.block_on(downloads.fetch(&config, bars))?;
@@ -577,7 +594,7 @@ impl Plan {
                 .unwrap_or_default();
                 if recorded.trim() == download.sha256 {
                     ui::warn(&format!(
-                        "Not upgrading {token}, the latest version is already installed"
+                        "Not upgrading {token}, the downloaded artifact has not changed"
                     ));
                     continue;
                 }
@@ -589,6 +606,12 @@ impl Plan {
                     item.from.as_deref().unwrap_or(""),
                     item.prepared.version()
                 ));
+            }
+            // A cask installed earlier in this command can be the conflict.
+            if let Some(conflict) = conflict(&paths, &item.prepared) {
+                ui::error(&conflict);
+                code = 1;
+                continue;
             }
             match installer::install(
                 &config,
@@ -624,6 +647,120 @@ impl Plan {
     }
 }
 
+/// The Caskroom name of the installed cask that `name` means: itself, or the
+/// old token of a cask that was renamed after its install. `user/repo/token`
+/// never means a cask whose receipt names another tap.
+pub fn installed_token(ctx: &mut Ctx, name: &str) -> Result<Option<String>> {
+    let paths = ctx.config.paths.clone();
+    let (tap, token) = match tap::split_full_name(name) {
+        Some((tap, token)) => (Some(tap.full()), token),
+        None => (None, name.to_owned()),
+    };
+    ferment_core::cellar::check_package_name(&token)?;
+    let from_tap = |token: &str| {
+        let recorded = state::third_party_tap(&paths, token);
+        match tap.as_deref() {
+            Some("homebrew/cask") => recorded.is_none(),
+            Some(tap) => recorded.is_none_or(|recorded| recorded == tap),
+            None => true,
+        }
+    };
+    if paths.caskroom.join(&token).is_dir() && from_tap(&token) {
+        return Ok(Some(token));
+    }
+    if tap.as_deref().is_some_and(|tap| tap != "homebrew/cask") {
+        return Ok(None);
+    }
+    // Removing a package must also work offline: without an index there are no
+    // renames to look up.
+    let Ok(index) = ctx.index() else {
+        return Ok(None);
+    };
+    let current = index.cask_rename(&token).unwrap_or(&token);
+    Ok(state::installed_casks(&paths)
+        .into_iter()
+        .map(|(installed, _)| installed)
+        .find(|installed| {
+            state::third_party_tap(&paths, installed).is_none()
+                && (installed == current || index.cask_rename(installed) == Some(current))
+        }))
+}
+
+/// The casks of `removed` that other installed casks need, and those casks.
+/// Without an index, the installed casks' receipts have to do.
+pub fn dependents(ctx: &mut Ctx, removed: &[String]) -> (Vec<String>, Vec<String>) {
+    let config = ctx.config.clone();
+    let paths = &config.paths;
+    let index = ctx.index().ok();
+    let current = |token: &str| {
+        index
+            .and_then(|index| index.cask_rename(token))
+            .unwrap_or(token)
+            .to_owned()
+    };
+    // A reference is a token, maybe an old one, or `user/repo/token`.
+    let means = |reference: &str, token: &str| {
+        let reference = reference.to_lowercase();
+        let tap = state::third_party_tap(paths, token);
+        match tap::split_full_name(&reference) {
+            Some((wanted, name)) => {
+                wanted.full() == tap.as_deref().unwrap_or("homebrew/cask")
+                    && current(&name) == current(token)
+            }
+            None => current(&reference) == current(token),
+        }
+    };
+    let mut required: Vec<String> = Vec::new();
+    let mut by: Vec<String> = Vec::new();
+    for (token, _) in state::installed_casks(paths) {
+        if removed.contains(&token) {
+            continue;
+        }
+        let references = dependencies(&config, index, &token, "cask");
+        let needed: Vec<&String> = removed
+            .iter()
+            .filter(|target| references.iter().any(|reference| means(reference, target)))
+            .collect();
+        if needed.is_empty() {
+            continue;
+        }
+        by.push(token);
+        for target in needed {
+            if !required.contains(target) {
+                required.push(target.clone());
+            }
+        }
+    }
+    (required, by)
+}
+
+/// The `depends_on` names of an installed cask, `kind` being `cask` or
+/// `formula`: from the package index, or from its receipt when the index does
+/// not have it.
+pub fn dependencies(
+    config: &Config,
+    index: Option<&Index>,
+    token: &str,
+    kind: &str,
+) -> Vec<String> {
+    if state::third_party_tap(&config.paths, token).is_none()
+        && let Some(index) = index
+        && let Some(id) = index.resolve_cask(token)
+        && let Ok(json) = index.cask_json(id)
+        && let Ok(prepared) = Prepared::new(config, token, &json, &CaskOptions::default())
+    {
+        return prepared.dependencies(kind);
+    }
+    state::read_receipt(&config.paths, token)
+        .as_ref()
+        .and_then(|receipt| receipt.get("runtime_dependencies")?.get(kind))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("full_name")?.as_str().map(str::to_owned))
+        .collect()
+}
+
 pub fn uninstall(
     ctx: &mut Ctx,
     tokens: &[String],
@@ -637,18 +774,13 @@ pub fn uninstall(
     let config = ctx.config.clone();
     let mut code = 0;
     for token in tokens {
-        let token = token.strip_prefix("homebrew/cask/").unwrap_or(token);
-        // An installed cask under an old token keeps its Caskroom name.
-        let token = if config.paths.caskroom.join(token).exists() {
-            token.to_owned()
-        } else {
-            let index = ctx.index()?;
-            index
-                .resolve_cask(token)
-                .map_or_else(|| token.to_owned(), |id| index.cask_token(id).to_owned())
-        };
-        // Without a receipt, fall back to the current API record's artifacts.
-        let fallback = if state::read_receipt(&config.paths, &token).is_none() {
+        let token = installed_token(ctx, token)?.unwrap_or_else(|| token.clone());
+        // When the receipt lists no artifacts, use the current API record's.
+        let recorded = state::read_receipt(&config.paths, &token)
+            .as_ref()
+            .and_then(state::receipt_artifacts)
+            .is_some_and(|artifacts| !artifacts.is_empty());
+        let fallback = if !recorded && state::third_party_tap(&config.paths, &token).is_none() {
             ctx.index().ok().and_then(|index| {
                 let id = index.resolve_cask(&token)?;
                 let json = index.cask_json(id).ok()?;

@@ -209,7 +209,7 @@ fn show_message_if_needed(paths: &Paths) -> Result<()> {
     if !any {
         return Ok(());
     }
-    crate::ui::ohai("Homebrew completions for external commands are unlinked by default!");
+    crate::ui::ohai("Homebrew completions for external commands are unlinked by default.");
     crate::ui::say(format_args!(
         "To opt-in to automatically linking external tap shell completion files, run:\n  fm completions link\nThen, follow the directions at https://docs.brew.sh/Shell-Completion"
     ));

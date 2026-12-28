@@ -239,6 +239,7 @@ mod tests {
             sha256: crate::sha256_hex(body),
             urls: vec![format!("{}/a.tar.gz", server.url)],
             manifest: None,
+            verify: false,
             file_name: "a--1.tar.gz".to_owned(),
             extra_needles: Vec::new(),
             store_key: None,

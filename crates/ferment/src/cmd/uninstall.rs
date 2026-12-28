@@ -17,6 +17,32 @@ fn sentence(items: &[String]) -> String {
     }
 }
 
+/// brew's `DependentsMessage`.
+fn refusal(required: &[String], by: &[String], names: &str) -> String {
+    format!(
+        "Refusing to uninstall {}\nbecause {} required by {}, which {} currently installed.\nYou can override this and force removal with:\n  fm uninstall --ignore-dependencies {names}",
+        sentence(required),
+        if required.len() == 1 {
+            "it is"
+        } else {
+            "they are"
+        },
+        sentence(by),
+        if by.len() == 1 { "is" } else { "are" },
+    )
+}
+
+/// Whether the keg's receipt names `tap`. One without a tap is from
+/// homebrew/core.
+fn from_tap(keg: &Keg, tap: &str) -> bool {
+    let receipt = keg.receipt();
+    receipt
+        .as_ref()
+        .and_then(|receipt| receipt.tap())
+        .unwrap_or("homebrew/core")
+        == tap
+}
+
 /// Remove one keg the way brew's `Keg#uninstall` does.
 pub fn remove_keg(paths: &Paths, keg: &Keg, quiet: bool) -> Result<()> {
     if !quiet {
@@ -132,26 +158,34 @@ pub fn uninstall(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
     }
     let paths = ctx.config.paths.clone();
     let mut formulae = Vec::new();
+    // The tap that `user/repo/wget` limits the kegs of `wget` to.
+    let mut taps: HashMap<String, String> = HashMap::new();
     let mut casks = Vec::new();
     for name in &names {
         let short = name.rsplit('/').next().unwrap_or(name).to_owned();
         cellar::check_package_name(&short)?;
-        // `user/repo/wget` names that tap's wget, never the core keg.
-        if let Some((tap, _)) = ferment_core::tap::split_full_name(name)
-            && !tap.is_official()
-            && ferment_core::query::installed::Rack::read(&paths, &short)
-                .is_some_and(|rack| rack.tap() != Some(tap.full().as_str()))
-        {
-            bail!(
-                "No such keg: {name} is not installed; {short} was installed from another tap. Run `fm info {short}` to see where it came from"
-            );
-        }
-        let is_formula = !cask_only && !cellar::kegs(&paths, &short).is_empty();
-        let is_cask = !formula_only && paths.caskroom.join(&short).is_dir();
+        let tap = ferment_core::tap::split_full_name(name)
+            .map(|(tap, _)| tap.full())
+            .filter(|tap| tap != "homebrew/cask");
+        let kegs = cellar::kegs(&paths, &short);
+        let is_formula = !cask_only && !kegs.is_empty();
+        let cask = if formula_only || is_formula {
+            None
+        } else {
+            super::cask::installed_token(ctx, name)?
+        };
         if is_formula {
+            if let Some(tap) = tap {
+                if !kegs.iter().any(|keg| from_tap(keg, &tap)) {
+                    bail!(
+                        "No such keg: {name} is not installed; {short} was installed from another tap. Run `fm info {short}` to see where it came from"
+                    );
+                }
+                taps.insert(short.clone(), tap);
+            }
             formulae.push(short);
-        } else if is_cask {
-            casks.push(short);
+        } else if let Some(token) = cask {
+            casks.push(token);
         } else {
             // Resolve aliases and renames through the index.
             let resolved = ctx.index().ok().and_then(|index| {
@@ -172,6 +206,14 @@ pub fn uninstall(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         }
     }
 
+    // Both checks run before anything is removed, and report together.
+    let mut refusals: Vec<String> = Vec::new();
+    if !ignore_dependencies && !casks.is_empty() {
+        let (required, by) = super::cask::dependents(ctx, &casks);
+        if !by.is_empty() {
+            refusals.push(refusal(&required, &by, &names.join(" ")));
+        }
+    }
     let targets: HashSet<String> = formulae.iter().cloned().collect();
     if !ignore_dependencies && !targets.is_empty() {
         let required = dependents(ctx, &targets)?;
@@ -191,15 +233,11 @@ pub fn uninstall(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
                 }
             }
             by.sort();
-            let it = if kegs.len() == 1 { "it is" } else { "they are" };
-            let which = if by.len() == 1 { "is" } else { "are" };
-            bail!(
-                "Refusing to uninstall {}\nbecause {it} required by {}, which {which} currently installed.\nYou can override this and force removal with:\n  fm uninstall --ignore-dependencies {}",
-                sentence(&kegs),
-                sentence(&by),
-                needed.join(" ")
-            );
+            refusals.push(refusal(&kegs, &by, &needed.join(" ")));
         }
+    }
+    if !refusals.is_empty() {
+        bail!(refusals.join("\n"));
     }
 
     let mut code = 0;
@@ -211,15 +249,18 @@ pub fn uninstall(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
             code = 1;
             continue;
         }
-        let kegs = cellar::kegs(&paths, name);
-        let selected: Vec<Keg> = if force {
-            kegs.clone()
-        } else {
-            match cellar::current_keg(&paths, name) {
-                Some(keg) => vec![keg],
-                None => continue,
-            }
-        };
+        let mut selected = cellar::kegs(&paths, name);
+        if let Some(tap) = taps.get(name) {
+            selected.retain(|keg| from_tap(keg, tap));
+        }
+        if !force {
+            let current = cellar::current_keg(&paths, name);
+            let position = selected
+                .iter()
+                .position(|keg| Some(keg) == current.as_ref())
+                .unwrap_or(selected.len().saturating_sub(1));
+            selected = selected.into_iter().skip(position).take(1).collect();
+        }
         for keg in &selected {
             if dry_run {
                 ui::say(format_args!(
@@ -234,13 +275,12 @@ pub fn uninstall(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         if !dry_run {
             let remaining = cellar::kegs(&paths, name);
             if let Some(left) = remaining.last() {
+                let versions: Vec<String> =
+                    remaining.iter().map(|keg| keg.version.clone()).collect();
                 ui::say(format_args!(
-                    "{name} {} is still installed.\nTo remove all versions, run:\n  fm uninstall --force {name}",
-                    remaining
-                        .iter()
-                        .map(|keg| keg.version.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "{name} {} {} still installed.\nTo remove all versions, run:\n  fm uninstall --force {name}",
+                    sentence(&versions),
+                    if versions.len() == 1 { "is" } else { "are" }
                 ));
                 let _ = link::optlink(&paths, left, &[]);
             }
@@ -269,8 +309,11 @@ pub fn autoremove(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
             break;
         }
         for name in &found {
-            for keg in cellar::kegs(&config.paths, name) {
+            for keg in install::unneeded_kegs(&config, name) {
                 remove_keg(&config.paths, &keg, true)?;
+            }
+            if let Some(left) = cellar::kegs(&config.paths, name).last() {
+                let _ = link::optlink(&config.paths, left, &[]);
             }
         }
         removable.extend(found);

@@ -249,6 +249,13 @@ impl Cmd {
             Mode::CcE | Mode::Cpp => [args, self.cppflags()].concat(),
             Mode::Ld => [self.ldflags(mode), args].concat(),
         };
+        // A shared library binds its symbols when it loads, not on first use.
+        if !MAC
+            && matches!(mode, Mode::CcLd | Mode::CxxLd)
+            && self.args.iter().any(|arg| arg == "-shared")
+        {
+            out.insert(0, "-Wl,-z,now".into());
+        }
         out.extend(self.positional.iter().cloned());
         out
     }

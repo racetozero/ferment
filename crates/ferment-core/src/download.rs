@@ -3,9 +3,11 @@
 //! Each job streams its HTTP body into a bounded channel. A blocking worker
 //! reads the channel, hashes every byte, copies it into the download cache
 //! and feeds gunzip and tar, so download, verification and extraction overlap
-//! completely. The staged keg is used only if the final sha256 matches. A
+//! completely. The staged keg is used only if the final sha256 matches and,
+//! for homebrew/core, its build provenance is valid (see [`attestation`]). A
 //! download that stops continues from its partial file (see [`Partial`]).
 
+use crate::attestation;
 use crate::cask::fetch::Queue;
 use crate::config::Config;
 use crate::partial::Partial;
@@ -33,9 +35,9 @@ pub struct BottleJob {
     pub sha256: String,
     /// URLs to try in order (artifact mirror, custom bottle domain, GHCR).
     pub urls: Vec<String>,
-    /// `(url, sha256, cache file name)` of the OCI manifest holding the
-    /// bottle tab. The file name is brew's `<name>-<version>.bottle_manifest.json`.
-    pub manifest: Option<(String, String, String)>,
+    pub manifest: Option<Manifest>,
+    /// Whether the bottle's build provenance must be valid (homebrew/core).
+    pub verify: bool,
     /// `wget--1.25.0_2.arm64_golden_gate.bottle.tar.gz`
     pub file_name: String,
     /// Extra byte strings that mark a file for relocation (the build prefix
@@ -44,6 +46,16 @@ pub struct BottleJob {
     /// The keg store entry for this bottle relocated into this prefix (see
     /// `keg_store`), when installs should use the store.
     pub store_key: Option<String>,
+}
+
+/// The OCI manifest that holds a bottle's tab and build provenance.
+#[derive(Debug, Clone)]
+pub struct Manifest {
+    /// URLs to try in order, as for the bottle.
+    pub urls: Vec<String>,
+    pub sha256: String,
+    /// brew's cache file name, `<name>-<version>.bottle_manifest.json`.
+    pub file_name: String,
 }
 
 /// A bottle unpacked into the staging directory.
@@ -81,10 +93,10 @@ pub fn cache_path(config: &Config, url: &str, file_name: &str) -> PathBuf {
     ))
 }
 
-/// The bottle URLs to try, honouring `HOMEBREW_ARTIFACT_DOMAIN`,
-/// `HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK` and `HOMEBREW_BOTTLE_DOMAIN`.
-pub fn bottle_urls(name: &str, sha256: &str) -> Vec<String> {
-    let path = format!("{}/blobs/sha256:{sha256}", image_name(name));
+/// The URLs to try for `path` in homebrew/core's registry, honouring
+/// `HOMEBREW_ARTIFACT_DOMAIN`, `HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK` and
+/// `HOMEBREW_BOTTLE_DOMAIN`.
+pub fn registry_urls(path: &str) -> Vec<String> {
     let default = format!("{DEFAULT_BOTTLE_DOMAIN}/{path}");
     let mut urls = Vec::new();
     if let Ok(domain) = std::env::var("HOMEBREW_ARTIFACT_DOMAIN")
@@ -174,47 +186,69 @@ fn cache_symlink(config: &Config, job: &BottleJob, cache_file: &Path) {
     let _ = std::os::unix::fs::symlink(Path::new("downloads").join(file_name), &link);
 }
 
-/// Fetch and verify the OCI manifest (from brew's download cache when a
-/// verified copy is there); return its `sh.brew.tab` annotation.
-async fn fetch_tab(
-    client: &reqwest::Client,
-    config: &Config,
-    url: &str,
-    sha256: &str,
-    file_name: &str,
-) -> Result<serde_json::Value> {
-    let cached = cache_path(config, url, file_name);
-    let body = match std::fs::read(&cached) {
-        Ok(body) if crate::sha256_hex(&body) == sha256 => Bytes::from(body),
-        _ => {
-            let mut request = client
-                .get(url)
-                .header("Accept", "application/vnd.oci.image.manifest.v1+json");
-            if let Some(auth) = registry_auth() {
-                request = request.header("Authorization", auth);
-            }
-            let body = request.send().await?.error_for_status()?.bytes().await?;
-            let actual = crate::sha256_hex(&body);
-            if actual != sha256 {
-                bail!("manifest {url} has sha256 {actual}, expected {sha256}");
-            }
-            if std::fs::create_dir_all(config.paths.downloads()).is_ok() {
-                let _ = crate::store::write_atomic(&cached, &body);
-            }
-            body
-        }
-    };
-    tab_from_manifest(&body, url)
+/// The manifest in brew's download cache, when its sha256 matches.
+fn cached_manifest(config: &Config, manifest: &Manifest) -> Option<serde_json::Value> {
+    let path = cache_path(config, manifest.urls.last()?, &manifest.file_name);
+    let body = std::fs::read(path).ok()?;
+    (crate::sha256_hex(&body) == manifest.sha256)
+        .then(|| serde_json::from_slice(&body).ok())
+        .flatten()
 }
 
-/// The `sh.brew.tab` annotation of an OCI manifest, parsed.
-fn tab_from_manifest(body: &[u8], url: &str) -> Result<serde_json::Value> {
-    let manifest: serde_json::Value = serde_json::from_slice(body)?;
-    let tab = manifest
-        .pointer("/annotations/sh.brew.tab")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| anyhow!("manifest {url} has no sh.brew.tab annotation"))?;
-    Ok(serde_json::from_str(tab)?)
+/// The manifest from the cache, or from the first URL that has it.
+async fn fetch_manifest(
+    client: &reqwest::Client,
+    config: &Config,
+    manifest: &Manifest,
+) -> Result<serde_json::Value> {
+    if let Some(cached) = cached_manifest(config, manifest) {
+        return Ok(cached);
+    }
+    let fetch = async |url: &str| -> Result<Bytes> {
+        let mut request = client
+            .get(url)
+            .header("Accept", "application/vnd.oci.image.manifest.v1+json");
+        if url.contains("ghcr.io")
+            && let Some(auth) = registry_auth()
+        {
+            request = request.header("Authorization", auth);
+        }
+        let body = request.send().await?.error_for_status()?.bytes().await?;
+        let actual = crate::sha256_hex(&body);
+        if actual != manifest.sha256 {
+            bail!("{url} has sha256 {actual}, expected {}", manifest.sha256);
+        }
+        Ok(body)
+    };
+    let mut last_error = anyhow!("it has no URL");
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250 << attempt)).await;
+        }
+        for url in &manifest.urls {
+            match fetch(url).await {
+                Ok(body) => {
+                    let path = cache_path(
+                        config,
+                        manifest.urls.last().unwrap_or(url),
+                        &manifest.file_name,
+                    );
+                    if std::fs::create_dir_all(config.paths.downloads()).is_ok() {
+                        let _ = crate::store::write_atomic(&path, &body);
+                    }
+                    return Ok(serde_json::from_slice(&body)?);
+                }
+                Err(error) => last_error = error,
+            }
+        }
+    }
+    Err(last_error)
+}
+
+/// The `sh.brew.tab` annotation of a manifest, parsed.
+fn tab_from_manifest(manifest: &serde_json::Value) -> Option<serde_json::Value> {
+    let tab = manifest.pointer("/annotations/sh.brew.tab")?.as_str()?;
+    serde_json::from_str(tab).ok()
 }
 
 /// Unpack a bottle whose file and manifest are both in the download cache,
@@ -223,16 +257,15 @@ fn tab_from_manifest(body: &[u8], url: &str) -> Result<serde_json::Value> {
 /// (it is then deleted, as `fetch_one` does).
 fn fetch_cached(config: &Config, job: &BottleJob, staging: &Path) -> Option<Staged> {
     let cache_file = cache_path(config, job.urls.last()?, &job.file_name);
-    let tab = match &job.manifest {
-        Some((url, sha256, file_name)) => {
-            let body = std::fs::read(cache_path(config, url, file_name)).ok()?;
-            if crate::sha256_hex(&body) != *sha256 {
-                return None;
-            }
-            tab_from_manifest(&body, url).ok()
-        }
+    let manifest = match &job.manifest {
+        Some(manifest) => Some(cached_manifest(config, manifest)?),
         None => None,
     };
+    if job.verify && attestation::check(config, job, manifest.as_ref()).is_err() {
+        // `fetch_one` checks it again and reports the error.
+        return None;
+    }
+    let tab = manifest.as_ref().and_then(tab_from_manifest);
     let keg_dir = staging.join(&job.name).join(&job.pkg_version);
     if let Some((entry, sidecar)) = job
         .store_key
@@ -344,14 +377,38 @@ async fn fetch_one(
     staging: PathBuf,
     bars: Arc<Bars>,
 ) -> Result<Staged> {
-    let tab_task = job.manifest.clone().map(|(url, sha, file_name)| {
+    let manifest_task = job.manifest.clone().map(|manifest| {
         let (client, config) = (client.clone(), config.clone());
-        tokio::spawn(async move {
-            fetch_tab(&client, &config, &url, &sha, &file_name)
-                .await
-                .ok()
-        })
+        tokio::spawn(async move { fetch_manifest(&client, &config, &manifest).await })
     });
+    // A verified download becomes a staged keg once its manifest is here and
+    // its build provenance is valid.
+    let finish = async |unpacked: Unpacked, cache_path: PathBuf| -> Result<Staged> {
+        let manifest = match manifest_task {
+            Some(task) => task.await.context("the manifest download stopped")?,
+            None => Err(anyhow!("the package index names none")),
+        };
+        if job.verify {
+            let checked = match &manifest {
+                Err(error) if job.manifest.is_some() => Err(anyhow!(
+                    "download the manifest that holds {}'s build provenance: {error:#}. Check your network or proxy (HTTPS_PROXY), or set HOMEBREW_NO_VERIFY_ATTESTATIONS=1 to install without this check",
+                    job.name
+                )),
+                manifest => attestation::check(&config, &job, manifest.as_ref().ok()),
+            };
+            if let Err(error) = checked {
+                let _ = std::fs::remove_dir_all(staging.join(&job.name));
+                return Err(error);
+            }
+        }
+        cache_symlink(&config, &job, &cache_path);
+        Ok(Staged {
+            keg_dir: staging.join(&job.name).join(&job.pkg_version),
+            source: Source::Unpacked(unpacked),
+            tab: manifest.ok().as_ref().and_then(tab_from_manifest),
+            cache_path,
+        })
+    };
     let needles: Vec<Vec<u8>> = std::iter::once(b"@@HOMEBREW_".to_vec())
         .chain(
             job.extra_needles
@@ -359,7 +416,6 @@ async fn fetch_one(
                 .map(|needle| needle.as_bytes().to_vec()),
         )
         .collect();
-    let keg_dir = staging.join(&job.name).join(&job.pkg_version);
     let primary_url = job.urls.last().cloned().unwrap_or_default();
     let cache_file = cache_path(&config, &primary_url, &job.file_name);
 
@@ -377,19 +433,7 @@ async fn fetch_one(
         })
         .await?;
         match result {
-            Ok(unpacked) => {
-                cache_symlink(&config, &job, &cache_file);
-                let tab = match tab_task {
-                    Some(task) => task.await.ok().flatten(),
-                    None => None,
-                };
-                return Ok(Staged {
-                    keg_dir,
-                    source: Source::Unpacked(unpacked),
-                    tab,
-                    cache_path: cache_file,
-                });
-            }
+            Ok(unpacked) => return finish(unpacked, cache_file).await,
             Err(_) => {
                 let _ = std::fs::remove_file(&cache_file);
                 let _ = std::fs::remove_dir_all(staging.join(&job.name));
@@ -421,19 +465,7 @@ async fn fetch_one(
             )
             .await
             {
-                Ok(unpacked) => {
-                    cache_symlink(&config, &job, &cache_file);
-                    let tab = match tab_task {
-                        Some(task) => task.await.ok().flatten(),
-                        None => None,
-                    };
-                    return Ok(Staged {
-                        keg_dir,
-                        source: Source::Unpacked(unpacked),
-                        tab,
-                        cache_path: cache_file,
-                    });
-                }
+                Ok(unpacked) => return finish(unpacked, cache_file).await,
                 Err(DownloadError::Fatal(error)) => {
                     last_error = Some(error);
                     break;

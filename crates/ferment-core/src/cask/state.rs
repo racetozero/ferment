@@ -78,6 +78,14 @@ pub fn installed_tap_full_name(paths: &Paths, token: &str) -> Option<String> {
     (tap != "homebrew/cask" && tap.contains('/')).then(|| format!("{tap}/{token}"))
 }
 
+/// The third-party tap an installed cask's receipt names. Casks from
+/// homebrew/cask and Homebrew's own former cask taps have none.
+pub fn third_party_tap(paths: &Paths, token: &str) -> Option<String> {
+    let receipt = read_receipt(paths, token)?;
+    let tap = crate::tap::TapName::parse(receipt.pointer("/source/tap")?.as_str()?)?.full();
+    (!tap.starts_with("homebrew/")).then_some(tap)
+}
+
 /// brew's metadata timestamp: UTC `%Y%m%d%H%M%S.%L`.
 pub fn timestamp() -> String {
     let now = jiff::Timestamp::now();

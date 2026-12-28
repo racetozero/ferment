@@ -191,7 +191,7 @@ pub fn plan(
             );
         }
         if flags & formula_flags::DEPRECATED != 0 {
-            ui::warn(&format!("{name} has been deprecated!"));
+            ui::warn(&format!("{name} has been deprecated."));
         }
 
         let installed = installed_version(config, &name);
@@ -346,22 +346,18 @@ pub fn bottle_job(
     let manifest = record
         .bottle_manifest_checksum
         .as_ref()
-        .map(|manifest_sha| {
-            (
-                format!(
-                    "{}/{image}/manifests/sha256:{manifest_sha}",
-                    download::DEFAULT_BOTTLE_DOMAIN
-                ),
-                manifest_sha.clone(),
-                format!("{name}-{version_rebuild}.bottle_manifest.json"),
-            )
+        .map(|manifest_sha| download::Manifest {
+            urls: download::registry_urls(&format!("{image}/manifests/sha256:{manifest_sha}")),
+            sha256: manifest_sha.clone(),
+            file_name: format!("{name}-{version_rebuild}.bottle_manifest.json"),
         });
     Ok(BottleJob {
         name: name.clone(),
         pkg_version,
-        urls: download::bottle_urls(&name, &sha256),
+        urls: download::registry_urls(&format!("{image}/blobs/sha256:{sha256}")),
         sha256,
         manifest,
+        verify: crate::attestation::enabled(),
         file_name,
         extra_needles: foreign_build_prefix(config, &name, record.bottle_cellar.as_deref())?
             .into_iter()
@@ -454,8 +450,8 @@ fn keg_only_caveat(config: &Config, name: &str, record: &FormulaRecord) -> Optio
     let prefix = config.paths.prefix.display();
     let opt = config.paths.opt().join(name);
     let mut text = format!(
-        "{name} is keg-only, which means it was not symlinked into {prefix},\nbecause {}\n",
-        reason.trim_end_matches('.').to_owned() + "."
+        "{name} is keg-only because {}.\nIt is not symlinked into {prefix} by default.\n",
+        reason.trim_end_matches('.')
     );
     if opt.join("bin").is_dir() || opt.join("sbin").is_dir() {
         let shell_rc = match std::env::var("SHELL")
@@ -468,14 +464,12 @@ fn keg_only_caveat(config: &Config, name: &str, record: &FormulaRecord) -> Optio
             _ => "~/.zshrc",
         };
         text.push_str(&format!(
-            "\nIf you need to have {name} first in your PATH, run:\n  echo 'export PATH=\"{}/bin:$PATH\"' >> {shell_rc}\n",
+            "\nTo put {name} first in your PATH, run:\n  echo 'export PATH=\"{}/bin:$PATH\"' >> {shell_rc}\n",
             opt.display()
         ));
     }
     if opt.join("lib").is_dir() || opt.join("include").is_dir() {
-        text.push_str(&format!(
-            "\nFor compilers to find {name} you may need to set:\n"
-        ));
+        text.push_str(&format!("\nIf compilers cannot find {name}, set:\n"));
         if opt.join("lib").is_dir() {
             text.push_str(&format!("  export LDFLAGS=\"-L{}/lib\"\n", opt.display()));
         }
@@ -488,7 +482,7 @@ fn keg_only_caveat(config: &Config, name: &str, record: &FormulaRecord) -> Optio
     }
     if opt.join("lib/pkgconfig").is_dir() {
         text.push_str(&format!(
-            "\nFor pkg-config to find {name} you may need to set:\n  export PKG_CONFIG_PATH=\"{}/lib/pkgconfig\"\n",
+            "\nIf `pkgconf` cannot find {name}, set:\n  export PKG_CONFIG_PATH=\"{}/lib/pkgconfig\"\n",
             opt.display()
         ));
     }
@@ -558,7 +552,7 @@ pub fn execute(
             .map(|step| step.name.as_str())
             .chain(casks.jobs.iter().map(|job| job.token.as_str()))
             .collect();
-        ui::ohai(&format!("Fetching downloads for: {}", names.join(", ")));
+        ui::ohai_download(&format!("Fetching downloads for: {}", names.join(", ")));
     }
     let staging = staging_root(&config.paths).join(format!("ferment-{}", std::process::id()));
     std::fs::create_dir_all(&staging).with_context(|| {
@@ -599,7 +593,7 @@ pub fn execute(
                         .map(|meta| meta.len())
                         .unwrap_or(0);
                     let mark = if ui::emoji() { "✔︎" } else { "==>" };
-                    crate::ui::say(format_args!(
+                    crate::ui::say_download(format_args!(
                         "{mark} Bottle {} ({})",
                         job.name,
                         cellar::disk_size(size)
@@ -893,6 +887,7 @@ fn pour_step(
     let paths = &config.paths;
     let keg = Keg::new(paths, &step.name, &step.pkg_version);
     let previous = cellar::current_keg(paths, &step.name);
+    let had_opt_link = cellar::opt_version(paths, &step.name).is_some();
     // From the unlink to the end, Ctrl-C waits: stopping halfway would leave
     // the formula unlinked, or only in the staging folder.
     let _deferred = crate::interrupt::defer();
@@ -958,9 +953,12 @@ fn pour_step(
             crate::services::write_keg_service_files(config, &keg.path, &step.name, record)?;
         }
         link::optlink(paths, &keg, &record.aliases)?;
-        let keg_only = record.is_keg_only_on(&config.platform);
+        // An installed formula stays linked or unlinked, as the user left it.
+        // One without its opt link was never fully installed: use the default.
+        let link = previously_linked.is_some()
+            || (!had_opt_link && !record.is_keg_only_on(&config.platform));
         if !options.skip_link
-            && !keg_only
+            && link
             && let Err(error) = link::link(
                 paths,
                 &keg,
@@ -1107,7 +1105,10 @@ pub fn unneeded_dependencies(config: &Config, index: &Index) -> Vec<String> {
     let mut receipts: HashMap<String, Option<cellar::Receipt>> = HashMap::new();
     for name in &installed {
         let receipt = cellar::current_keg(&config.paths, name).and_then(|keg| keg.receipt());
-        if receipt.as_ref().is_none_or(|receipt| receipt.on_request()) {
+        if receipt
+            .as_ref()
+            .is_none_or(|receipt| receipt.installed_on_request != Some(false))
+        {
             on_request.insert(name.clone());
         }
         receipts.insert(name.clone(), receipt);
@@ -1134,6 +1135,28 @@ pub fn unneeded_dependencies(config: &Config, index: &Index) -> Vec<String> {
     installed
         .into_iter()
         .filter(|name| !on_request.contains(name) && !required.contains(name))
+        .collect()
+}
+
+/// The kegs of an unneeded formula that `autoremove` removes, oldest first:
+/// the versions of the current keg's tap whose receipts say they were not
+/// installed on request.
+pub fn unneeded_kegs(config: &Config, name: &str) -> Vec<Keg> {
+    let tap = |keg: &Keg| {
+        keg.receipt()
+            .and_then(|receipt| receipt.tap().map(str::to_owned))
+    };
+    let Some(current) = cellar::current_keg(&config.paths, name) else {
+        return Vec::new();
+    };
+    let current_tap = tap(&current);
+    cellar::kegs(&config.paths, name)
+        .into_iter()
+        .filter(|keg| {
+            keg.receipt()
+                .is_some_and(|receipt| receipt.installed_on_request == Some(false))
+                && tap(keg) == current_tap
+        })
         .collect()
 }
 

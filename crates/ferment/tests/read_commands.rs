@@ -259,9 +259,11 @@ fn fetch_cask_verifies_cached_pkg_once_without_installing() {
         &["app", "homebrew/cask/app", "Homebrew/homebrew-cask/App"],
     );
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(stdout(&output).matches(&checksum).count(), 1);
+    // Piped output carries no download messages, as in brew.
+    assert_eq!(stdout(&output), "");
+    assert_eq!(stderr(&output).matches(&checksum).count(), 1);
     // brew prints `Downloaded to:` only for a new download.
-    assert!(!stdout(&output).contains("Downloaded to:"));
+    assert!(!stderr(&output).contains("Downloaded to:"));
     let link = fixture.root.join("cache/Cask/app--2.0.pkg");
     assert_eq!(std::fs::read(link).unwrap(), PKG);
     assert!(!fixture.prefix().join("Caskroom/app").exists());
@@ -344,9 +346,9 @@ fn fetch_cask_force_downloads_again() {
     let first = fetch_casks(&fixture, &["app"]);
     assert!(first.status.success(), "{}", stderr(&first));
     assert!(
-        stdout(&first).contains("Downloaded to:"),
+        stderr(&first).contains("Downloaded to:"),
         "{}",
-        stdout(&first)
+        stderr(&first)
     );
     assert_eq!(served.load(Ordering::SeqCst), 1);
 
@@ -370,9 +372,9 @@ fn fetch_cask_force_downloads_again() {
     let forced = fetch_casks(&fixture, &["--force", "app"]);
     assert!(forced.status.success(), "{}", stderr(&forced));
     assert!(
-        stdout(&forced).contains("Downloaded to:"),
+        stderr(&forced).contains("Downloaded to:"),
         "{}",
-        stdout(&forced)
+        stderr(&forced)
     );
     assert_eq!(served.load(Ordering::SeqCst), 2);
 }
@@ -446,12 +448,12 @@ fn fetch_casks_respects_tap_trust_and_installed_sources() {
         ],
     );
     assert!(trusted.status.success(), "{}", stderr(&trusted));
-    assert_eq!(stdout(&trusted).matches(&checksum).count(), 1);
+    assert_eq!(stderr(&trusted).matches(&checksum).count(), 1);
 
     // The same token from a second tap is a distinct request.
     let both = fetch_casks(&fixture, &["acme/tools/widget", "other/tools/widget"]);
     assert!(both.status.success(), "{}", stderr(&both));
-    assert_eq!(stdout(&both).matches(&checksum).count(), 2);
+    assert_eq!(stderr(&both).matches(&checksum).count(), 2);
     for version in ["1.0", "2.0"] {
         let link = fixture
             .root
@@ -802,7 +804,7 @@ fn info_json_uses_brew_key_order_and_installed_state() {
     let human = stdout(&fixture.run(&["info", "foo"]));
     assert!(
         human.starts_with(
-            "==> foo: stable 1.2 (bottled)\nFoo tool\nhttps://foo.example\nInstalled (on request)\n"
+            "==> foo: stable 1.2 (bottled) (Formula)\nFoo tool\nhttps://foo.example\nInstalled (on request)\n"
         ),
         "{human}"
     );
@@ -1091,4 +1093,378 @@ fn install_dry_run_writes_nothing_and_conflicting_flags_fail() {
         assert_eq!(output.status.code(), Some(1), "{flags:?}");
         assert!(stderr(&output).contains("mutually exclusive"), "{flags:?}");
     }
+}
+
+/// Give an installed keg's receipt another tap.
+fn set_tap(fixture: &Fixture, name: &str, version: &str, tap: &str) {
+    let path = fixture
+        .prefix()
+        .join(format!("Cellar/{name}/{version}/INSTALL_RECEIPT.json"));
+    let mut receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    receipt["source"]["tap"] = tap.into();
+    std::fs::write(path, receipt.to_string()).unwrap();
+}
+
+#[test]
+fn autoremove_removes_only_versions_installed_as_dependencies() {
+    let fixture = Fixture::new();
+    fixture.keg("lib", "1.0", false, false, &[]);
+    fixture.keg("lib", "1.1", false, true, &[]);
+    fixture.keg("lib", "1.2", false, false, &[]);
+    set_tap(&fixture, "lib", "1.2", "acme/tools");
+    fixture.keg("lib", "1.3", true, false, &[]);
+    let output = fixture.run(&["autoremove"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let rack = fixture.prefix().join("Cellar/lib");
+    for (version, kept) in [("1.0", false), ("1.1", true), ("1.2", true), ("1.3", false)] {
+        assert_eq!(rack.join(version).is_dir(), kept, "{version}");
+    }
+}
+
+#[test]
+fn uninstall_takes_the_version_from_the_named_tap() {
+    let fixture = Fixture::new();
+    fixture.keg("lib", "1.0", false, true, &[]);
+    set_tap(&fixture, "lib", "1.0", "acme/tools");
+    fixture.keg("lib", "9.0", false, true, &[]);
+    fixture.keg("lib", "10.0", true, true, &[]);
+    let other = fixture.run(&["uninstall", "other/tools/lib"]);
+    assert!(stderr(&other).contains("installed from another tap"));
+    let output = fixture.run(&["uninstall", "acme/tools/lib"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("lib 9.0 and 10.0 are still installed."),
+        "{}",
+        stdout(&output)
+    );
+    let rack = fixture.prefix().join("Cellar/lib");
+    assert!(!rack.join("1.0").exists());
+    assert!(rack.join("9.0").is_dir() && rack.join("10.0").is_dir());
+}
+
+#[test]
+fn pinned_packages_fail_reinstall_and_uninstall() {
+    let fixture = Fixture::new();
+    fixture.keg("lonely", "0.1", true, true, &[]);
+    fixture.pin("lonely", "0.1");
+    for command in ["reinstall", "uninstall"] {
+        let output = fixture.run(&[command, "lonely"]);
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        assert!(stderr(&output).contains("lonely is pinned. You must unpin it to"));
+    }
+    assert!(fixture.prefix().join("Cellar/lonely/0.1").is_dir());
+}
+
+/// `suite` needs `app` by its old token, and `app` was renamed from `old-app`.
+fn renamed_cask_fixture() -> Fixture {
+    let mut payload: serde_json::Value = serde_json::from_str(PAYLOAD).unwrap();
+    payload["cask_renames"] = serde_json::json!({"old-app": "app"});
+    payload["casks"]["suite"] = serde_json::json!({
+        "version": "1.0", "url_args": ["https://suite.example/s.zip"], "sha256": "bb",
+        "raw_artifacts": [[":app", ["Suite.app"]]],
+        "depends_on_args": {":cask": ["old-app"], ":formula": ["lonely"]}
+    });
+    Fixture::with_payload(&payload.to_string())
+}
+
+#[test]
+fn uninstall_checks_dependent_casks_before_it_removes_anything() {
+    let fixture = renamed_cask_fixture();
+    fixture.keg("lonely", "0.1", true, true, &[]);
+    fixture.cask("app", "2.0");
+    fixture.cask("suite", "1.0");
+    let refused = fixture.run(&["uninstall", "lonely", "app"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains(
+            "Refusing to uninstall app\nbecause it is required by suite, which is currently installed."
+        ),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(fixture.prefix().join("Cellar/lonely/0.1").is_dir());
+    assert!(fixture.prefix().join("Caskroom/app/2.0").is_dir());
+
+    // Both together, or on request, is fine.
+    let both = fixture.run(&["uninstall", "--cask", "app", "suite"]);
+    assert!(both.status.success(), "{}", stderr(&both));
+    assert!(!fixture.prefix().join("Caskroom/app").exists());
+}
+
+#[test]
+fn uninstall_finds_a_renamed_cask_but_not_another_taps() {
+    let fixture = renamed_cask_fixture();
+    fixture.cask("old-app", "1.0");
+    fixture.cask("app", "7.0");
+    std::fs::write(
+        fixture
+            .prefix()
+            .join("Caskroom/app/.metadata/INSTALL_RECEIPT.json"),
+        r#"{"source":{"tap":"acme/tools"},"uninstall_artifacts":[]}"#,
+    )
+    .unwrap();
+    // The tap's `app` is not homebrew/cask's: no upgrade, and not removed.
+    assert!(!stdout(&fixture.run(&["outdated", "--cask"])).contains("app\n"));
+    let output = fixture.run(&["uninstall", "--cask", "homebrew/cask/app"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!fixture.prefix().join("Caskroom/old-app").exists());
+    assert!(fixture.prefix().join("Caskroom/app/7.0").is_dir());
+    let wrong = fixture.run(&["uninstall", "--cask", "other/tools/app"]);
+    assert_eq!(wrong.status.code(), Some(1));
+    let right = fixture.run(&["uninstall", "--cask", "acme/tools/app"]);
+    assert!(right.status.success(), "{}", stderr(&right));
+    assert!(!fixture.prefix().join("Caskroom/app").exists());
+}
+
+#[test]
+fn bundle_cleanup_keeps_what_the_brewfile_needs() {
+    let fixture = renamed_cask_fixture();
+    for name in ["foo", "lonely", "rust", "buildtool"] {
+        fixture.keg(name, "1.0", true, true, &[]);
+    }
+    for token in ["app", "suite", "behind"] {
+        fixture.cask(token, "1.0");
+    }
+    let brewfile = fixture.root.join("Brewfile");
+    std::fs::write(
+        &brewfile,
+        "brew \"foo\"\ncask \"suite\"\ncargo \"ripgrep\"\n",
+    )
+    .unwrap();
+    let output = fixture.run(&[
+        "bundle",
+        "cleanup",
+        &format!("--file={}", brewfile.display()),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "==> Would uninstall formulae:\nbuildtool\n==> Would uninstall casks:\nbehind\nRun `fm bundle cleanup --force` with the same options to make these changes.\n"
+    );
+}
+
+/// A gzipped tar of `foo/1.2_1/bin/foo`, the bottle of the payload's `foo`.
+fn foo_bottle() -> &'static [u8] {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("foo/1.2_1/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("foo"), "#!/bin/sh\n").unwrap();
+    let archive = dir.path().join("foo.tar.gz");
+    let status = Command::new("tar")
+        .args(["-czf".as_ref(), archive.as_os_str()])
+        .arg("-C")
+        .arg(dir.path())
+        .arg("foo")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::read(archive).unwrap().leak()
+}
+
+#[test]
+fn upgrades_need_build_provenance_and_keep_an_unlinked_formula_unlinked() {
+    let bottle = foo_bottle();
+    let (url, _) = serve(bottle);
+    let mut payload: serde_json::Value = serde_json::from_str(PAYLOAD).unwrap();
+    payload["formulae"]["foo"]["bottle_checksum"] = ferment_core::sha256_hex(bottle).into();
+    payload["formulae"]["foo"]["stable_dependencies"] = serde_json::json!([]);
+    // (linked before, has its opt link, linked after)
+    for (was_linked, opt, linked) in [
+        (false, true, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        let fixture = Fixture::with_payload(&payload.to_string());
+        fixture.keg("foo", "1.1", true, true, &[]);
+        if !opt {
+            std::fs::remove_file(fixture.prefix().join("opt/foo")).unwrap();
+        }
+        let links = fixture.prefix().join("var/homebrew/linked/foo");
+        if !was_linked {
+            std::fs::remove_file(&links).unwrap();
+        }
+        let upgrade = |skip: &str| {
+            fixture
+                .command()
+                .env("HOMEBREW_BOTTLE_DOMAIN", &url)
+                .env("HOMEBREW_NO_VERIFY_ATTESTATIONS", skip)
+                .env("HOMEBREW_NO_AUTOREMOVE", "1")
+                .args(["upgrade", "foo"])
+                .output()
+                .unwrap()
+        };
+        // This bottle has no manifest, so nothing says who built it.
+        let supported = cfg!(target_os = "linux")
+            || (cfg!(target_arch = "aarch64")
+                && ferment_core::config::Platform::detect()
+                    .macos_version
+                    .is_some_and(|(major, _)| major >= 15));
+        if supported {
+            let refused = upgrade("");
+            assert_eq!(refused.status.code(), Some(1));
+            assert!(
+                stderr(&refused).contains("has no build provenance attestation"),
+                "{}",
+                stderr(&refused)
+            );
+            assert!(!fixture.prefix().join("Cellar/foo/1.2_1").exists());
+            assert!(fixture.prefix().join("Cellar/foo/1.1").is_dir());
+        }
+        let upgraded = upgrade("1");
+        assert!(upgraded.status.success(), "{}", stderr(&upgraded));
+        assert!(fixture.prefix().join("Cellar/foo/1.2_1/bin/foo").is_file());
+        assert!(fixture.prefix().join("opt/foo/bin/foo").is_file());
+        assert_eq!(links.symlink_metadata().is_ok(), linked);
+        assert_eq!(fixture.prefix().join("bin/foo").exists(), linked);
+    }
+}
+
+#[test]
+fn pin_warns_when_a_linked_sibling_runs_instead() {
+    let mut payload: serde_json::Value = serde_json::from_str(PAYLOAD).unwrap();
+    payload["formulae"]["tool@8"] = payload["formulae"]["lonely"].clone();
+    payload["formulae"]["tool@8"]["keg_only_args"] = serde_json::json!([":versioned_formula"]);
+    let fixture = Fixture::with_payload(&payload.to_string());
+    fixture.keg("tool", "9.0", true, true, &[]);
+    fixture.keg("tool@8", "8.0", true, true, &[]);
+    let prefix = fixture.prefix();
+    std::fs::remove_file(prefix.join("var/homebrew/linked/tool@8")).unwrap();
+    std::fs::write(prefix.join("Cellar/tool@8/8.0/bin/tool"), "").unwrap();
+    std::fs::create_dir_all(prefix.join("bin")).unwrap();
+    std::os::unix::fs::symlink("../Cellar/tool/9.0/bin/tool", prefix.join("bin/tool")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", prefix.join("bin").display());
+    let warned = fixture.run_env(&["pin", "tool@8"], "PATH", &path);
+    assert_eq!(
+        stderr(&warned),
+        "Warning: tool@8 is pinned, but tool (9.0) is the linked version.\nTo remove the pin, run:\n  fm unpin tool@8\nOr to switch to tool@8, run:\n  fm link tool@8\n"
+    );
+    assert!(fixture.run(&["unpin", "tool@8"]).status.success());
+    // Without the sibling's commands on PATH there is nothing to warn about.
+    assert_eq!(stderr(&fixture.run(&["pin", "tool@8"])), "");
+}
+
+#[test]
+fn cask_info_names_the_type_conflicts_and_tap() {
+    let mut payload: serde_json::Value = serde_json::from_str(PAYLOAD).unwrap();
+    payload["casks"]["app"]["conflicts_with_args"] =
+        serde_json::json!({":cask": ["selfupd", "behind"]});
+    let fixture = Fixture::with_payload(&payload.to_string());
+    let text = stdout(&fixture.run(&["info", "app"]));
+    assert!(
+        text.starts_with(
+            "==> app (App): 2.0 (Cask)\nAn app\nhttps://app.example\nConflicts with:\n  behind\n  selfupd\nNot installed\n"
+        ),
+        "{text}"
+    );
+    fixture.cask("behind", "3.0");
+    let text = stdout(&fixture.run(&["info", "app"]));
+    assert!(
+        text.contains("Conflicts with installed:\n  behind\nNot installed\n"),
+        "{text}"
+    );
+}
+
+/// Between `fm update` and `fm upgrade` a restart runs the old version, so
+/// the service must not get the new version's options.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_service_runs_as_its_installed_version_defines_it() {
+    let mut payload: serde_json::Value = serde_json::from_str(PAYLOAD).unwrap();
+    payload["formulae"]["foo"]["service_run_args"] =
+        serde_json::json!([["$HOMEBREW_PREFIX/opt/foo/bin/foo", "--new"]]);
+    let fixture = Fixture::with_payload(&payload.to_string());
+    let command = || -> String {
+        let output = fixture.run(&["services", "info", "foo", "--json"]);
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{}", stderr(&output)));
+        json[0]["command"].as_str().unwrap().to_owned()
+    };
+    fixture.keg("foo", "1.1", true, true, &[]);
+    // Without the keg's own formula, the current one has to do.
+    assert!(
+        command().ends_with("/opt/foo/bin/foo --new"),
+        "{}",
+        command()
+    );
+    let dir = fixture.prefix().join("Cellar/foo/1.1/.brew");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("foo.rb"),
+        r#"class Foo < Formula
+  desc "Foo tool"
+  homepage "https://foo.example"
+  url "https://foo.example/foo-1.1.tar.gz"
+  sha256 "aa"
+  service do
+    run [opt_bin/"foo", "--old"]
+  end
+end
+"#,
+    )
+    .unwrap();
+    assert!(
+        command().ends_with("/opt/foo/bin/foo --old"),
+        "{}",
+        command()
+    );
+    fixture.keg("foo", "1.2_1", true, true, &[]);
+    assert!(
+        command().ends_with("/opt/foo/bin/foo --new"),
+        "{}",
+        command()
+    );
+}
+
+#[test]
+fn uninstall_and_bundle_cleanup_work_without_a_package_index() {
+    let fixture = Fixture::new();
+    std::fs::remove_dir_all(fixture.root.join("cache")).unwrap();
+    let run = |args: &[&str]| {
+        fixture
+            .command()
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let unknown = run(&["uninstall", "nothere"]);
+    assert!(
+        stderr(&unknown).contains("No such keg:"),
+        "{}",
+        stderr(&unknown)
+    );
+    for token in ["app", "suite", "behind"] {
+        fixture.cask(token, "1.0");
+    }
+    // Offline, the receipts still tell which casks need each other.
+    std::fs::write(
+        fixture
+            .prefix()
+            .join("Caskroom/suite/.metadata/INSTALL_RECEIPT.json"),
+        r#"{"source":{"tap":"homebrew/cask"},"uninstall_artifacts":[],"runtime_dependencies":{"cask":[{"full_name":"app"}]}}"#,
+    )
+    .unwrap();
+    let refused = run(&["uninstall", "--cask", "app"]);
+    assert!(
+        stderr(&refused).contains("required by suite"),
+        "{}",
+        stderr(&refused)
+    );
+    let brewfile = fixture.root.join("Brewfile");
+    std::fs::write(&brewfile, "cask \"suite\"\ncask \"absent\"\n").unwrap();
+    let cleanup = run(&[
+        "bundle",
+        "cleanup",
+        &format!("--file={}", brewfile.display()),
+    ]);
+    assert!(
+        stdout(&cleanup).contains("Would uninstall casks:\nbehind\nRun"),
+        "{}{}",
+        stdout(&cleanup),
+        stderr(&cleanup)
+    );
+    let removed = run(&["uninstall", "--cask", "suite"]);
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    assert!(!fixture.prefix().join("Caskroom/suite").exists());
 }

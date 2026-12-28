@@ -135,6 +135,34 @@ fn decorate(name: &str, installed: bool, deprecated: bool, disabled: bool) -> St
     format!("{base}{}", term::lifecycle_suffix(deprecated, disabled))
 }
 
+/// brew's `fuzzy_search_full_names`: the names that `raw` is a likely
+/// misspelling of, with or without their tap. A name in several taps is
+/// listed once for each.
+fn full_names_like(core: &[&str], taps: &[names::TapItem], raw: &str) -> Vec<String> {
+    let full_names: Vec<String> = taps.iter().map(|item| item.full_name()).collect();
+    // Equally close words keep this order.
+    let mut seen: HashSet<&str> = HashSet::new();
+    let words: Vec<&str> = core
+        .iter()
+        .copied()
+        .chain(taps.iter().map(|item| item.name.as_str()))
+        .chain(full_names.iter().map(String::as_str))
+        .filter(|word| seen.insert(word))
+        .collect();
+    let mut found = Vec::new();
+    for word in spell::correct(words, raw) {
+        if core.contains(&word) || word.contains('/') {
+            found.push(word.to_owned());
+        }
+        found.extend(
+            taps.iter()
+                .filter(|item| item.name == word)
+                .map(|item| item.full_name()),
+        );
+    }
+    found
+}
+
 fn search_formulae(index: &Index, paths: &Paths, query: &Query, raw: &str) -> Vec<String> {
     let tap_items = names::tap_items(paths, false);
     let macos = cfg!(target_os = "macos");
@@ -178,18 +206,8 @@ fn search_formulae(index: &Index, paths: &Paths, query: &Query, raw: &str) -> Ve
         let mut dictionary: Vec<&str> = (0..index.formula_count())
             .map(|id| index.formula_name(id))
             .collect();
-        dictionary.extend(tap_items.iter().map(|item| item.name.as_str()));
-        dictionary.sort_unstable();
-        dictionary.dedup();
-        let full_names: Vec<String> = tap_items.iter().map(|item| item.full_name()).collect();
-        let words = dictionary
-            .into_iter()
-            .chain(full_names.iter().map(String::as_str));
-        for suggestion in spell::correct(words, raw) {
-            let full = index.resolve_formula(suggestion).map_or_else(
-                || suggestion.to_owned(),
-                |id| index.formula_name(id).to_owned(),
-            );
+        dictionary.extend(index.formula_alias_pairs().map(|(alias, _)| alias));
+        for full in full_names_like(&dictionary, &tap_items, raw) {
             if !results.contains(&full) {
                 results.push(full);
             }
@@ -248,34 +266,22 @@ fn search_casks(index: &Index, paths: &Paths, query: &Query, raw: &str) -> Vec<S
             .map(|item| item.full_name())
             .collect();
     }
-    // Casks of untrusted taps fail to load in brew and are left out.
-    let (trusted_taps, trusted_casks) = names::trust_store("trustedcasks");
-    let tap_tokens: Vec<String> = tap_items
-        .iter()
-        .map(|item| item.full_name())
-        .filter(|full| {
-            trusted_casks.contains(full)
-                || trusted_taps
-                    .iter()
-                    .any(|tap| full.starts_with(&format!("{tap}/")))
-        })
-        .collect();
-    let mut tokens: Vec<&str> = (0..index.cask_count())
+    let tap_tokens: Vec<String> = tap_items.iter().map(|item| item.full_name()).collect();
+    let core: Vec<&str> = (0..index.cask_count())
         .map(|id| index.cask_token(id))
         .collect();
+    let mut tokens = core.clone();
     tokens.extend(tap_tokens.iter().map(String::as_str));
+    let similar = match query {
+        Query::Text(_) => full_names_like(&core, &tap_items, raw),
+        Query::Regex(_) => Vec::new(),
+    };
     let mut results: Vec<&str> = tokens
         .iter()
         .copied()
         .filter(|token| query.matches(token))
+        .chain(similar.iter().map(String::as_str))
         .collect();
-    if let Query::Text(_) = query {
-        for suggestion in spell::correct(tokens.iter().copied(), raw) {
-            if !results.contains(&suggestion) {
-                results.push(suggestion);
-            }
-        }
-    }
     results.sort_unstable();
     results.dedup();
     let installed_casks: HashSet<String> = installed::casks(paths)
@@ -289,14 +295,21 @@ fn search_casks(index: &Index, paths: &Paths, query: &Query, raw: &str) -> Vec<S
                 let flags = index.cask_flags(id);
                 decorate(
                     token,
-                    installed_casks.contains(token),
+                    installed_casks.contains(token)
+                        && ferment_core::cask::state::third_party_tap(paths, token).is_none(),
                     flags & ferment_core::index::cask_flags::DEPRECATED != 0,
                     flags & ferment_core::index::cask_flags::DISABLED != 0,
                 )
             }
             None => decorate(
                 token,
-                installed_casks.contains(installed::short_name(token)),
+                installed_casks.contains(installed::short_name(token))
+                    && ferment_core::cask::state::installed_tap_full_name(
+                        paths,
+                        installed::short_name(token),
+                    )
+                    .as_deref()
+                        == Some(token),
                 false,
                 false,
             ),

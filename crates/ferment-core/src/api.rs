@@ -179,15 +179,19 @@ impl FormulaRecord {
         let args = self.keg_only_args.as_ref()?;
         let reason = args.first().and_then(Value::as_str).unwrap_or("");
         let explanation = args.get(1).and_then(Value::as_str);
-        let text = match reason {
-            ":provided_by_macos" => "macOS already provides this software and installing another version in\nparallel can cause all kinds of trouble.".to_owned(),
-            ":shadowed_by_macos" => "macOS provides similar software and installing this software in\nparallel can cause all kinds of trouble.".to_owned(),
-            ":versioned_formula" => "this is an alternate version of another formula.".to_owned(),
-            other => other.trim_start_matches(':').replace('_', " "),
-        };
-        Some(match explanation {
-            Some(extra) if !extra.is_empty() => format!("{text}\n\n{extra}"),
-            _ => text,
+        if let Some(explanation) = explanation.filter(|text| !text.is_empty()) {
+            return Some(explanation.trim().to_owned());
+        }
+        Some(match reason {
+            ":provided_by_macos" => "macOS already provides this software".to_owned(),
+            ":shadowed_by_macos" => "macOS provides similar software".to_owned(),
+            ":versioned_formula" => "it is an alternate version of another formula".to_owned(),
+            // Text can be escaped, to tell it from a symbol.
+            other => other
+                .strip_prefix('\\')
+                .unwrap_or(other)
+                .trim_start_matches(':')
+                .to_owned(),
         })
     }
 

@@ -2,7 +2,7 @@
 //! background services with launchd (macOS) or `systemctl --user` (Linux),
 //! using the same files and labels as `brew services`.
 
-use super::Ctx;
+use super::{Config, Ctx};
 use crate::args::Args;
 use anyhow::{Context as _, Result, bail};
 use ferment_core::api::FormulaRecord;
@@ -58,31 +58,60 @@ pub(super) fn cached_index(ctx: &mut Ctx) -> Option<&Index> {
 
 /// The service block of an installed core formula. Tap kegs (whose receipt
 /// names another tap) only have the service files in their keg.
-fn spec_for(index: Option<&Index>, sys: &System, name: &str) -> Option<ServiceSpec> {
+fn spec_for(
+    index: Option<&Index>,
+    config: &Config,
+    sys: &System,
+    name: &str,
+) -> Option<ServiceSpec> {
     let index = index?;
     let id = index.formula_id(name)?;
     let json = index.formula_json(id).ok()?;
     if !std::str::from_utf8(&json).is_ok_and(|text| text.contains("\"service_")) {
         return None;
     }
-    let tap = cellar::current_keg(&sys.paths, name)
+    let keg = cellar::current_keg(&sys.paths, name);
+    let tap = keg
+        .as_ref()
         .and_then(|keg| keg.receipt())
         .and_then(|receipt| receipt.tap().map(str::to_owned));
     if tap.is_some_and(|tap| tap != "homebrew/core") {
         return None;
     }
     let record: FormulaRecord = serde_json::from_slice(&json).ok()?;
-    ServiceSpec::from_record(name, &record, &sys.spec_context())
+    let spec = ServiceSpec::from_record(name, &record, &sys.spec_context())?;
+    // An installed version that is not the current one runs with its own
+    // service block, from the formula kept in its keg, under today's names.
+    let own = keg
+        .filter(|keg| keg.version != index.formula_pkg_version(id))
+        .and_then(|keg| {
+            let dir = keg.path.join(".brew");
+            let file = dir.join(format!("{name}.rb"));
+            let source = std::fs::read_to_string(&file).ok()?;
+            let host = ferment_core::tap::host(config);
+            let formula = ferment_rb::load_formula_file(&source, &file, &dir, name, &host).ok()?;
+            let record: FormulaRecord = serde_json::from_value(formula.to_api_record()).ok()?;
+            ServiceSpec::from_record(name, &record, &sys.spec_context())
+        });
+    let Some(mut own) = own else {
+        return Some(spec);
+    };
+    own.plist_name = spec.plist_name;
+    own.plist_name_explicit = spec.plist_name_explicit;
+    own.service_name = spec.service_name;
+    own.service_name_explicit = spec.service_name_explicit;
+    Some(own)
 }
 
 /// Every installed formula that has a service, sorted by name.
 fn available(ctx: &mut Ctx, sys: &System) -> Vec<(String, Option<ServiceSpec>)> {
     let names = cellar::installed_formulae(&sys.paths);
+    let config = ctx.config.clone();
     let index = cached_index(ctx);
     names
         .into_iter()
         .map(|name| {
-            let spec = spec_for(index, sys, &name);
+            let spec = spec_for(index, &config, sys, &name);
             (name, spec)
         })
         .filter(|(name, spec)| Service::new(sys, name, spec.clone()).is_service())
@@ -92,6 +121,7 @@ fn available(ctx: &mut Ctx, sys: &System) -> Vec<(String, Option<ServiceSpec>)> 
 /// A named formula: installed racks first, then the index (aliases and
 /// renames resolve to the canonical name).
 fn resolve(ctx: &mut Ctx, sys: &System, name: &str) -> Result<(String, Option<ServiceSpec>)> {
+    let config = ctx.config.clone();
     let index = cached_index(ctx);
     let canonical = if sys.paths.cellar.join(name).is_dir() {
         Some(name.to_owned())
@@ -107,7 +137,7 @@ fn resolve(ctx: &mut Ctx, sys: &System, name: &str) -> Result<(String, Option<Se
             "No available formula with the name \"{name}\".\nCheck the spelling with `fm search {name}`, or run `fm update` if the formula is new"
         );
     };
-    let spec = spec_for(index, sys, &canonical);
+    let spec = spec_for(index, &config, sys, &canonical);
     Ok((canonical, spec))
 }
 
@@ -189,7 +219,7 @@ pub fn services(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         Sub::Cleanup => cleanup(ctx, &sys),
         _ => {
             if all && !named.is_empty() {
-                ui::warn("The `--all` argument overrides provided formula argument!");
+                ui::warn("Ignoring the named formulae because `--all` is set.");
             }
             let found = if all {
                 available(ctx, &sys)
@@ -546,12 +576,12 @@ fn service_load(service: &Service<'_>, file: Option<&Path>, enable: bool) -> Res
     let startup = service.spec.as_ref().is_some_and(|spec| spec.require_root);
     if sys.root && !startup {
         ui::warn(&format!(
-            "`{}` must be run as non-root to start at user login!\nThe service will run as root unless configured otherwise.",
+            "`{}` must be run as non-root to start at user login.\nThe service will run as root unless configured otherwise.",
             service.name
         ));
     } else if !sys.root && startup {
         ui::warn(&format!(
-            "`{}` must be run as root to start at system startup!",
+            "`{}` must be run as root to start at system startup.",
             service.name
         ));
     }
@@ -951,7 +981,8 @@ fn cleanup(ctx: &mut Ctx, sys: &System) -> Result<u8> {
             ));
             continue;
         }
-        let spec = spec_for(cached_index(ctx), sys, &formula);
+        let config = ctx.config.clone();
+        let spec = spec_for(cached_index(ctx), &config, sys, &formula);
         orphans.push((label, formula, spec));
     }
     let mut to_kill = Vec::new();

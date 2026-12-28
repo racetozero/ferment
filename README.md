@@ -49,7 +49,9 @@ ferment takes its name from what happens after you brew.
   TLS-inspecting proxy adds. `HTTPS_PROXY` and `NO_PROXY` work.
 - **Stay safe.** ferment verifies the signature of Homebrew's package index,
   checks the SHA-256 checksum of every bottle, and refuses archives that try
-  to write outside their destination.
+  to write outside their destination. It also checks that Homebrew's own build
+  system signed each homebrew/core bottle, offline, as brew does. To skip that
+  check, set `HOMEBREW_NO_VERIFY_ATTESTATIONS=1`.
 
 ## Install
 
@@ -388,9 +390,10 @@ SCRATCH=/some/empty/dir ZB=/path/to/zb just bench-macos   # macOS installs again
 
 ## Compatibility
 
-ferment follows [brew 7.0.21](https://github.com/Homebrew/brew/releases/tag/7.0.21).
+ferment follows [brew 7.0.23](https://github.com/Homebrew/brew/releases/tag/7.0.23).
 A weekly check reports each newer Homebrew release, with a link to its
-changes. Run it with `just upstream`.
+changes, and any change to the Sigstore keys that verify bottles. Run it with
+`just upstream`.
 
 ## Development
 

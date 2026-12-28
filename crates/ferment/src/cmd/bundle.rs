@@ -67,6 +67,19 @@ fn is_installed_cask(ctx: &Ctx, token: &str) -> bool {
     ctx.config.paths.caskroom.join(short(token)).is_dir()
 }
 
+/// The formula that installs a Brewfile entry which is not a formula or cask.
+fn package_manager(entry: &BrewfileEntry) -> Option<&str> {
+    match entry {
+        BrewfileEntry::Mas { .. } => Some("mas"),
+        BrewfileEntry::Other { kind, .. } => Some(match kind.as_str() {
+            "cargo" => "rust",
+            "npm" => "node",
+            other => other,
+        }),
+        _ => None,
+    }
+}
+
 /// Run a bundle extension installer (`mas`, `code`, `cargo`, ...).
 fn run_external(program: &str, args: &[&str]) -> bool {
     std::process::Command::new(program)
@@ -263,11 +276,23 @@ fn install(ctx: &mut Ctx, path: &Path, no_upgrade: bool) -> Result<u8> {
         &options,
         super::cask::env_options()?,
     )?;
+    // `autoremove` must not take what the Brewfile asks for, or the package
+    // managers its other entries need, when their dependents go.
+    for name in entries.iter().filter_map(|entry| match entry {
+        BrewfileEntry::Brew { name, .. } => Some(short(name)),
+        other => package_manager(other),
+    }) {
+        for keg in cellar::kegs(&ctx.config.paths, name) {
+            if keg.receipt().is_some_and(|receipt| !receipt.on_request()) {
+                cellar::Receipt::set_on_request(&keg.receipt_path(), true)?;
+            }
+        }
+    }
     if failures != 0 {
         bail!("`fm bundle` failed! Fix the errors above and run it again");
     }
     ui::say(format_args!(
-        "`fm bundle` complete! {count} Brewfile dependencies now installed."
+        "`fm bundle` complete. {count} Brewfile dependencies now installed."
     ));
     Ok(0)
 }
@@ -378,21 +403,43 @@ fn dump(ctx: &mut Ctx, path: &Path, force: bool, describe: bool) -> Result<u8> {
 
 fn cleanup(ctx: &mut Ctx, path: &Path, force: bool) -> Result<u8> {
     let entries = load(ctx, path)?;
-    let wanted_formulae: Vec<String> = entries
-        .iter()
-        .filter_map(|entry| match entry {
-            BrewfileEntry::Brew { name, .. } => Some(short(name).to_owned()),
-            _ => None,
-        })
-        .collect();
-    let wanted_casks: Vec<String> = entries
+    let config = ctx.config.clone();
+    let paths = config.paths.clone();
+    // The Brewfile's casks and, through them, every cask and formula they need.
+    let mut wanted_casks: Vec<String> = Vec::new();
+    let mut cask_formulae: Vec<String> = Vec::new();
+    let mut waiting: Vec<String> = entries
         .iter()
         .filter_map(|entry| match entry {
             BrewfileEntry::Cask { token, .. } => Some(short(token).to_owned()),
             _ => None,
         })
         .collect();
-    let paths = ctx.config.paths.clone();
+    while let Some(name) = waiting.pop() {
+        let Some(token) = super::cask::installed_token(ctx, &name)? else {
+            continue;
+        };
+        if wanted_casks.contains(&token) {
+            continue;
+        }
+        let index = ctx.index().ok();
+        waiting.extend(super::cask::dependencies(&config, index, &token, "cask"));
+        cask_formulae.extend(
+            super::cask::dependencies(&config, index, &token, "formula")
+                .iter()
+                .map(|name| short(name).to_owned()),
+        );
+        wanted_casks.push(token);
+    }
+    let wanted_formulae: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            BrewfileEntry::Brew { name, .. } => Some(short(name)),
+            other => package_manager(other),
+        })
+        .map(str::to_owned)
+        .chain(cask_formulae)
+        .collect();
     // Keep the runtime dependencies of wanted formulae.
     let mut keep: std::collections::HashSet<String> = wanted_formulae.iter().cloned().collect();
     for name in &wanted_formulae {
@@ -423,7 +470,7 @@ fn cleanup(ctx: &mut Ctx, path: &Path, force: bool) -> Result<u8> {
             ui::say(format_args!("{}", extra_casks.join("\n")));
         }
         ui::say(format_args!(
-            "Run `fm bundle cleanup --force` to make these changes."
+            "Run `fm bundle cleanup --force` with the same options to make these changes."
         ));
         return Ok(1);
     }

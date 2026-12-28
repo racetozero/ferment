@@ -35,7 +35,7 @@ Further help:
 
 /// The Homebrew release whose behaviour ferment follows. `--version` prints
 /// it first because scripts parse `Homebrew <version>` from the first line.
-pub const HOMEBREW_COMPAT_VERSION: &str = "7.0.21";
+pub const HOMEBREW_COMPAT_VERSION: &str = "7.0.23";
 
 /// Resolve a formula name for `--prefix`/`--cellar` without loading its
 /// record: a core formula, alias or rename, a third-party tap file, or an

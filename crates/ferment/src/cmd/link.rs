@@ -149,8 +149,83 @@ pub fn pin(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         // brew pins the newest installed keg.
         let newest = cellar::kegs(&paths, &keg.name).pop().unwrap_or(keg);
         link::pin(&paths, &newest)?;
+        if let Some(warning) = pinned_sibling_warning(ctx, &newest) {
+            ui::warn(&warning);
+        }
     }
     Ok(0)
+}
+
+/// brew's `Caveats#pinned_sibling_text`: the shell runs the commands of a
+/// linked sibling (`php` for `php@8.5`) instead of the pinned formula's, so
+/// the pin does not hold what the user runs.
+fn pinned_sibling_warning(ctx: &mut Ctx, keg: &Keg) -> Option<String> {
+    if std::env::var_os("HOMEBREW_NO_PATH_SHADOW_CHECK").is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    let paths = ctx.config.paths.clone();
+    let cellar_dir = std::fs::canonicalize(&paths.cellar).ok()?;
+    let path = std::env::var_os("PATH")?;
+    let family = |name: &str| name.split('@').next().unwrap_or(name).to_owned();
+    // Where the shell finds each command, and the sibling keg it belongs to.
+    let mut found = Vec::new();
+    for dir in ["bin", "sbin"].map(|dir| paths.opt().join(&keg.name).join(dir)) {
+        for command in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Some(first) = std::env::split_paths(&path)
+                .map(|dir| dir.join(command.file_name()))
+                .find(|candidate| candidate.is_file())
+            else {
+                continue;
+            };
+            let Ok(target) = std::fs::canonicalize(&first) else {
+                continue;
+            };
+            let mut parts = target
+                .strip_prefix(&cellar_dir)
+                .into_iter()
+                .flat_map(|rest| rest.iter())
+                .map(|part| part.to_string_lossy().into_owned());
+            if let (Some(name), Some(version)) = (parts.next(), parts.next())
+                && name != keg.name
+                && family(&name) == family(&keg.name)
+            {
+                found.push((first, name, version));
+            }
+        }
+    }
+    let (_, sibling, version) = found.iter().find(|(_, name, version)| {
+        cellar::linked_version(&paths, name).as_deref() == Some(version.as_str())
+    })?;
+    let name = &keg.name;
+    let record = ctx.index().ok().and_then(|index| {
+        let id = index.resolve_formula(name)?;
+        index.formula_record(id).ok()
+    });
+    let keg_only = record
+        .as_ref()
+        .is_some_and(|record| record.is_keg_only_on(&ctx.config.platform));
+    let versioned = record
+        .and_then(|record| record.keg_only_args)
+        .is_some_and(|args| {
+            args.first().and_then(serde_json::Value::as_str) == Some(":versioned_formula")
+        });
+    let mut advice = vec![format!("remove the pin, run:\n  fm unpin {name}")];
+    // `fm link` does not move commands found in a sibling's `opt` directory,
+    // and refuses other keg-only formulae without `--force`.
+    let in_prefix = |file: &std::path::Path| {
+        ["bin", "sbin"]
+            .iter()
+            .any(|dir| file.parent() == Some(&paths.prefix.join(dir)))
+    };
+    if found.iter().all(|(file, _, _)| in_prefix(file)) && (!keg_only || versioned) {
+        let link = format!("switch to {name}, run:\n  fm link {name}");
+        // An unlinked formula should be linked, unless it is keg-only.
+        advice.insert(usize::from(keg_only), link);
+    }
+    Some(format!(
+        "{name} is pinned, but {sibling} ({version}) is the linked version.\nTo {}",
+        advice.join("\nOr to ")
+    ))
 }
 
 pub fn unpin(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {

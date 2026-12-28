@@ -74,7 +74,7 @@ impl Queue {
                 (true, Ok(_)) => "✔︎",
                 (true, Err(_)) => "✘",
             };
-            ui::say(format_args!("{mark} Cask {} ({})", job.token, job.version));
+            ui::say_download(format_args!("{mark} Cask {} ({})", job.token, job.version));
         })
         .await?;
         Ok(())

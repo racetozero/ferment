@@ -942,6 +942,7 @@ fn tap_bottle_job(
             sha256,
         )],
         manifest: None,
+        verify: false,
         file_name: format!(
             "{}--{pkg_version}.{tag}.bottle{}.tar.gz",
             formula.name,

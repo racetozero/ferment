@@ -291,7 +291,7 @@ pub fn deps(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         && std::env::var_os("HOMEBREW_NO_ENV_HINTS").is_none()
     {
         ferment_core::ui::warn(&format!(
-            "`fm deps` is not the actual runtime dependencies because {reason}!\nThis means dependencies may differ from a formula's declared dependencies.\nHide these hints with `HOMEBREW_NO_ENV_HINTS=1` (see `man brew`)."
+            "`fm deps` is not the actual runtime dependencies because {reason}.\nThis means dependencies may differ from a formula's declared dependencies.\nHide these hints with `HOMEBREW_NO_ENV_HINTS=1` (see `man brew`)."
         ));
     }
     let recursive = !direct;

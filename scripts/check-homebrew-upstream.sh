@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compare the Homebrew release that ferment follows with the latest one.
-# Exit 0: current. Exit 1: a newer release needs a parity review. Exit 2: error.
+# Exit 0: current. Exit 1: a newer release needs a parity review, or the
+# Sigstore keys changed. Exit 2: error.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,6 +52,17 @@ else
     exit 2
   fi
   latest_release="$(gh api "repos/$repository/releases/latest" --jq .tag_name)"
+fi
+
+# ferment verifies bottles with the Sigstore keys built into it. Bottles signed
+# after Sigstore changes them need a new ferment release.
+trusted_root="crates/ferment-core/src/attestation/trusted_root.json"
+if command -v gh >/dev/null 2>&1 &&
+  ! gh api -H "Accept: application/vnd.github.raw" \
+    "repos/$repository/contents/Library/Homebrew/attestation/trusted_root.json" |
+    diff "$repo_root/$trusted_root" - >&2; then
+  echo "Homebrew's Sigstore keys differ from $trusted_root. Copy Homebrew's file, run \`just test attestation\`, and release a new ferment."
+  exit 1
 fi
 
 if [[ "$latest_release" == "$baseline_release" ]]; then

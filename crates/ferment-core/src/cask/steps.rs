@@ -624,6 +624,8 @@ fn run_step(env: &Env<'_>, step: &Value) -> Result<()> {
                 }
             }
         }
+        // The user may have trusted it, and the new version needs it.
+        "delete_keychain_certificate" if env.upgrading && !env.options.zap => {}
         "delete_keychain_certificate" => {
             let name = get("name").as_str().unwrap_or_default();
             let found = system::run(

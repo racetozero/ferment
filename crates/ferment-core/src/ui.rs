@@ -80,6 +80,31 @@ pub fn say(text: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stdout().lock(), "{text}");
 }
 
+/// Whether messages about downloads belong on standard output. Piped output
+/// is for a program (`fm info --json=v2 | jq`), so there they go to standard
+/// error, as in brew. In agent mode they are part of the reply.
+fn downloads_on_stdout() -> bool {
+    mode() == Mode::Agent || std::io::stdout().is_terminal()
+}
+
+/// A line about a download.
+pub fn say_download(text: std::fmt::Arguments<'_>) {
+    if downloads_on_stdout() {
+        say(text);
+    } else {
+        let _ = writeln!(std::io::stderr().lock(), "{text}");
+    }
+}
+
+/// `==> title` for a batch of downloads.
+pub fn ohai_download(title: &str) {
+    if downloads_on_stdout() {
+        ohai(title);
+    } else {
+        ohai_stderr(title);
+    }
+}
+
 /// [`say`] without the line break.
 pub fn put(text: std::fmt::Arguments<'_>) {
     let mut out = std::io::stdout().lock();

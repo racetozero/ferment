@@ -36,6 +36,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex(&sha2::Sha256::digest(data))
 }
 pub mod advisories;
+pub mod attestation;
 pub mod build;
 pub mod ca_bundle;
 pub mod cask;
