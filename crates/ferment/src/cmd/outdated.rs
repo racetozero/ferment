@@ -183,13 +183,20 @@ pub fn outdated(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
                     .as_ref()
                     .map(|version| format!(" [pinned at {version}]"))
                     .unwrap_or_default();
-                writeln!(
-                    out,
-                    "{} ({}) != {}{pinned}",
-                    entry.name,
-                    entry.installed_versions.join(", "),
-                    entry.current_version
-                )?;
+                let installed = entry.installed_versions.join(", ");
+                if installed == "latest" && entry.current_version == "latest" {
+                    writeln!(
+                        out,
+                        "{} (latest) [checksum checked on upgrade]{pinned}",
+                        entry.name
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "{} ({installed}) != {}{pinned}",
+                        entry.name, entry.current_version
+                    )?;
+                }
             } else {
                 writeln!(out, "{}", entry.name)?;
             }

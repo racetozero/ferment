@@ -550,6 +550,81 @@ fn outdated_reports_older_kegs_and_exits_one_for_named_hits() {
     );
 }
 
+#[test]
+fn greedy_latest_lists_upgrade_candidates_without_downloading() {
+    let (url, served) = serve(PKG);
+    let mut payload: serde_json::Value = serde_json::from_str(PAYLOAD).unwrap();
+    payload["casks"]["app"] = serde_json::json!({
+        "version": "latest", "auto_updates": true, "url_args": [url], "sha256": ":no_check",
+        "raw_artifacts": [[":app", ["App.app"]]]
+    });
+    payload["casks"]["gone"] = payload["casks"]["app"].clone();
+    payload["casks"]["behind"] = payload["casks"]["app"].clone();
+    payload["casks"]["gone"]["disable_args"] =
+        serde_json::json!({":date":"2000-01-01", ":because":":unmaintained"});
+    let fixture = Fixture::with_payload(&payload.to_string());
+    fixture.cask("app", "latest");
+    fixture.cask("gone", "latest");
+    let checksum = fixture
+        .prefix()
+        .join("Caskroom/app/.metadata/LATEST_DOWNLOAD_SHA256");
+    std::fs::write(&checksum, ferment_core::sha256_hex(PKG)).unwrap();
+
+    for flag in ["--greedy", "--greedy-latest"] {
+        let list = fixture.run(&["outdated", "--cask", flag]);
+        assert!(list.status.success(), "{}", stderr(&list));
+        assert_eq!(stdout(&list), "app\n");
+        let plan = fixture.run(&["upgrade", "--dry-run", "--cask", flag]);
+        assert!(plan.status.success(), "{}", stderr(&plan));
+        assert!(stdout(&plan).contains("app latest -> latest"));
+        assert!(!stdout(&plan).contains("gone"));
+    }
+    assert_eq!(
+        stdout(&fixture.run(&["outdated", "--greedy-auto-updates"])),
+        ""
+    );
+    assert_eq!(fixture.run(&["outdated", "app"]).status.code(), Some(0));
+    let verbose = fixture.run(&["outdated", "-v", "--greedy-latest"]);
+    assert_eq!(
+        stdout(&verbose),
+        "app (latest) [checksum checked on upgrade]\n"
+    );
+    let named = fixture.run(&["outdated", "-g", "app", "--json=v2"]);
+    assert_eq!(named.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&named.stdout).unwrap();
+    assert_eq!(json["casks"][0]["current_version"], "latest");
+    assert_eq!(
+        json["casks"][0]["installed_versions"],
+        serde_json::json!(["latest"])
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+
+    // The upgrade itself compares the download with the saved checksum.
+    let upgrade = fixture
+        .command()
+        .env("HOMEBREW_NO_SUDO", "1")
+        .env("HOMEBREW_CASK_OPTS", "--no-quarantine")
+        .args(["upgrade", "--cask", "--greedy-latest"])
+        .output()
+        .unwrap();
+    assert!(upgrade.status.success(), "{}", stderr(&upgrade));
+    assert!(
+        stderr(&upgrade).contains("Not upgrading app"),
+        "{}",
+        stderr(&upgrade)
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 1);
+
+    // A previously versioned cask can switch to :latest in the index.
+    fixture.cask("behind", "1.0");
+    let selected = fixture.run_env(
+        &["outdated", "-v"],
+        "HOMEBREW_UPGRADE_GREEDY_CASKS",
+        "behind",
+    );
+    assert_eq!(stdout(&selected), "behind (1.0) != latest\n");
+}
+
 /// brew's `Cask#outdated_version` for `auto_updates` casks: a cask with one
 /// app is outdated only while that app is behind, also with `--greedy`;
 /// other `auto_updates` casks only with `--greedy`.

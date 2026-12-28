@@ -56,11 +56,12 @@ Uninstall and install again, keeping how each package was installed.
 Upgrade outdated packages. Without names: every outdated formula, cask and
 tap package, and then ferment itself (set FERMENT_NO_SELF_UPDATE=1 to skip).
 
-  -n, --dry-run   Show what would be upgraded
-      --cask      Only casks
-      --formula   Only formulae
-  -g, --greedy    Also casks that update themselves or use version :latest
-      --agent     One JSON line on stdout, for coding agents",
+  -n, --dry-run         Show what would be upgraded
+      --cask            Only casks
+      --formula         Only formulae
+  -g, --greedy          Also check self-updating and version :latest casks
+      --greedy-latest   Also check version :latest casks
+      --agent           One JSON line on stdout, for coding agents",
     ),
     (
         &["uninstall", "remove", "rm"],
@@ -123,14 +124,16 @@ List installed packages, or the files of the named ones.
         &["outdated"],
         "Usage: fm outdated [options] [formula|cask ...]
 
-List installed packages that have a newer version. Exits 1 when a named
-package is outdated.
+List installed packages with available upgrades. For version :latest,
+list candidates without downloading. Upgrade skips unchanged downloads.
+Exits 1 when a named package is listed.
 
-      --json[=v2]   brew's JSON
-  -g, --greedy      Also casks that update themselves or use version :latest
-      --cask        Only casks
-      --formula     Only formulae
-      --agent       One JSON line on stdout, for coding agents",
+      --json[=v2]       brew's JSON
+  -g, --greedy          Also check self-updating and version :latest casks
+      --greedy-latest   Also list version :latest candidates
+      --cask            Only casks
+      --formula         Only formulae
+      --agent           One JSON line on stdout, for coding agents",
     ),
     (
         &["deps"],

@@ -1012,32 +1012,27 @@ pub fn outdated(
                 (flags, version, full, raw_artifacts)
             }
         };
-        if flags & cask_flags::DISABLED != 0 || current.is_empty() {
-            continue;
-        }
-        let greedy_here = greedy.all || named || env_greedy || greedy_casks.contains(&token);
-        let is_outdated = if flags & cask_flags::VERSION_LATEST != 0 || current == "latest" {
-            greedy_here || greedy.latest
-        } else if installed == current {
-            false
-        } else if flags & cask_flags::AUTO_UPDATES != 0 {
-            let raw_artifacts = match id {
-                Some(id) => index
-                    .cask_record(id)
-                    .map(|record| record.raw_artifacts)
-                    .unwrap_or_default(),
-                None => tap_artifacts,
-            };
-            crate::outdated::auto_updates_outdated(
-                &raw_artifacts,
-                &state::metadata_dir(&config.paths, &token),
-                &installed,
-                &current,
-                greedy_here || greedy.auto_updates,
-            )
-        } else {
-            true
+        let greedy = Greedy {
+            all: greedy.all || named || env_greedy || greedy_casks.contains(&token),
+            ..greedy
         };
+        let is_outdated =
+            crate::outdated::cask_candidate(flags, &installed, &current, greedy, |greedy_auto| {
+                let raw_artifacts = match id {
+                    Some(id) => index
+                        .cask_record(id)
+                        .map(|record| record.raw_artifacts)
+                        .unwrap_or_default(),
+                    None => tap_artifacts,
+                };
+                crate::outdated::auto_updates_outdated(
+                    &raw_artifacts,
+                    &state::metadata_dir(&config.paths, &token),
+                    &installed,
+                    &current,
+                    greedy_auto,
+                )
+            });
         if is_outdated {
             out.push(OutdatedCask {
                 token,
