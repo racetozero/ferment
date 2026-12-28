@@ -601,11 +601,18 @@ fn check_for_config_scripts(doctor: &mut Doctor<'_>) -> Option<Finding> {
     ))
 }
 
+fn has_clang(developer_dir: &Path) -> bool {
+    developer_dir.join("usr/bin/clang").is_file()
+        || developer_dir
+            .join("Toolchains/XcodeDefault.xctoolchain/usr/bin/clang")
+            .is_file()
+}
+
 fn check_for_installed_developer_tools(doctor: &mut Doctor<'_>) -> Option<Finding> {
     if doctor.ctx.config.platform.os != Os::Macos {
         return None;
     }
-    let clt = Path::new("/Library/Developer/CommandLineTools/usr/bin/clang").exists();
+    let clt = Path::new("/Library/Developer/CommandLineTools/usr/bin/clang").is_file();
     let xcode = clt
         || std::process::Command::new("/usr/bin/xcode-select")
             .arg("-p")
@@ -613,7 +620,7 @@ fn check_for_installed_developer_tools(doctor: &mut Doctor<'_>) -> Option<Findin
             .ok()
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-            .is_some_and(|dir| Path::new(&dir).join("usr/bin/clang").exists());
+            .is_some_and(|dir| has_clang(Path::new(&dir)));
     if xcode {
         return None;
     }
@@ -995,6 +1002,21 @@ fn check_ferment_index_age(doctor: &mut Doctor<'_>) -> Option<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_clang_in_both_developer_directory_layouts() {
+        for relative in [
+            "usr/bin/clang",
+            "Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let clang = dir.path().join(relative);
+            std::fs::create_dir_all(clang.parent().unwrap()).unwrap();
+            assert!(!has_clang(dir.path()));
+            std::fs::write(clang, "").unwrap();
+            assert!(has_clang(dir.path()), "missing {relative}");
+        }
+    }
 
     #[test]
     fn broken_symlinks_are_found_without_following_directory_links() {
