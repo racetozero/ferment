@@ -14,6 +14,9 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+mod verified;
+pub use verified::verified;
+
 fn symlinked(a: &Artifact) -> bool {
     matches!(
         a.key.as_str(),
@@ -390,6 +393,10 @@ fn publish(
         // Keep the old state until the caller has rechecked the app.
         verify()?;
         ensure!(
+            Installed::read(&ready, &item.token, &item.installed).as_ref() == Some(installed),
+            "backup metadata changed during verification"
+        );
+        ensure!(
             Installed::read(&root.join(".metadata"), &item.token, &item.current).as_ref()
                 == Some(&prepared),
             "published metadata changed during refresh"
@@ -729,6 +736,7 @@ fn refresh(
     let _deferred = crate::interrupt::defer();
     let scratch = tempfile::Builder::new()
         .prefix(".refresh-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .tempdir_in(&paths.caskroom)?;
     installed.prepare(
         &metadata,

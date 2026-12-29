@@ -159,6 +159,37 @@ the receipt's `version` matches the local catalog. A `skipped` or `error`
 result includes a `reason`. Errors cause a nonzero exit after the remaining
 casks have been checked. Successful changes are kept.
 
+#### Verify a specific app before writing
+
+On macOS an updater with independent publisher and build information can
+require an exact match. Pass one official cask and one JSON object on stdin
+(up to 4096 bytes). For example, save the following as `expected.json`.
+
+```json
+{
+  "token": "example", "from": "1.9", "version": "1.10", "build": "21",
+  "app": "Example.app", "bundle_id": "org.example.App", "team_id": "ABC123DE45"
+}
+```
+
+```sh
+fm tab --refresh --cask --expect-stdin --json example < expected.json
+```
+
+Supply the identity from a trusted source independent of the installed
+app. This mode verifies the cached signed catalog for the current platform,
+the Developer ID signature, bundle identifier, team, exact release and build.
+Checks run locally and do not request online revocation or notarization data.
+Only compact receipts for a single app in `/Applications` with unchanged
+uninstall and zap actions qualify.
+
+The command checks again after exchanging the record. If verification fails,
+it restores the original when both copies and the lock are still intact.
+On a conflicting write it preserves the backup and reports its path on
+stderr. Retrying the same input rechecks the evidence before reporting
+`current`. A failed check exits nonzero. There is no automatic fallback to a
+less restrictive refresh.
+
 ### Third-party taps
 
 ferment reads tap formulae and casks with its own Ruby interpreter. It never

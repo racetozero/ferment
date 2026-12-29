@@ -17,13 +17,14 @@ pub fn tab(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
     let formula_only = args.flag(&["--formula", "--formulae"]);
     let cask_only = args.flag(&["--cask", "--casks"]);
     let refresh = args.flag(&["--refresh"]);
+    let expect = refresh && args.flag(&["--expect-stdin"]);
     let json = refresh && (args.flag(&["--json"]) || args.agent);
     let names = args.named()?;
     if refresh {
         if on || off || formula_only || !cask_only || names.is_empty() {
             bail!("Invalid usage: fm tab --refresh --cask [--json] <cask> [...]");
         }
-        return refresh_receipts(ctx, names, json);
+        return refresh_receipts(ctx, names, json, expect);
     }
     if formula_only && cask_only {
         bail!(
@@ -130,11 +131,14 @@ pub fn tab(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
 
 /// Resolve only the names supplied by the caller. Reject conflicting origins
 /// before doing any work, including when a bare name precedes both of them.
-fn refresh_receipts(ctx: &Ctx, names: Vec<String>, json: bool) -> Result<u8> {
+fn refresh_receipts(ctx: &Ctx, names: Vec<String>, json: bool, expect: bool) -> Result<u8> {
     use ferment_core::cask::refresh::{self, Outcome};
     use ferment_core::tap::{self, TapName};
     use serde_json::json;
 
+    if expect && names.len() != 1 {
+        bail!("Invalid usage: --expect-stdin requires exactly one cask");
+    }
     let mut requests: Vec<(String, Option<TapName>)> = Vec::new();
     for name in names {
         let (token, tap) = if name.contains('/') {
@@ -164,11 +168,22 @@ fn refresh_receipts(ctx: &Ctx, names: Vec<String>, json: bool) -> Result<u8> {
         }
     }
 
-    let index = ferment_core::store::cached_index(&ctx.config);
+    let index = if expect {
+        None
+    } else {
+        ferment_core::store::cached_index(&ctx.config)
+    };
     let mut rows = Vec::new();
     let mut code = 0;
     for (token, tap) in requests {
-        let result = refresh::named(&ctx.config, index.as_ref(), &token, tap.as_ref());
+        let result = if expect {
+            if tap.is_some_and(|t| t.full() != "homebrew/cask") || std::io::stdin().is_terminal() {
+                bail!("Invalid usage: --expect-stdin requires an official cask and JSON on stdin");
+            }
+            refresh::verified(&ctx.config, &token, std::io::stdin().lock())
+        } else {
+            refresh::named(&ctx.config, index.as_ref(), &token, tap.as_ref())
+        };
         let (message, row) = match result {
             Ok(Outcome::Refreshed { before, after }) => (
                 format!("Refreshed {token} receipt ({before} -> {after})"),
@@ -178,10 +193,15 @@ fn refresh_receipts(ctx: &Ctx, names: Vec<String>, json: bool) -> Result<u8> {
                 format!("{token} receipt is current ({version})"),
                 json!({"token":token, "status":"current", "version":version}),
             ),
-            Ok(Outcome::Skipped(reason)) => (
-                format!("Skipping {token}: {reason}"),
-                json!({"token":token, "status":"skipped", "reason":reason}),
-            ),
+            Ok(Outcome::Skipped(reason)) => {
+                if expect {
+                    code = 1;
+                }
+                (
+                    format!("Skipping {token}: {reason}"),
+                    json!({"token":token, "status":"skipped", "reason":reason}),
+                )
+            }
             Err(error) => {
                 code = 1;
                 ui::error(&format!("Could not refresh {token}: {error:#}"));

@@ -858,6 +858,63 @@ fn tab_refresh_respects_the_installed_language_and_requested_source() {
 }
 
 #[test]
+fn tab_expectations_never_fall_back_to_the_writable_index() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let f = self_updated_app("3.1");
+    let tab = f
+        .prefix()
+        .join("Caskroom/selfupd/.metadata/INSTALL_RECEIPT.json");
+    let before = std::fs::read(&tab).unwrap();
+    let input = serde_json::json!({"token":"selfupd","from":"2.0","version":"3.0","build":"123",
+            "app":"Selfupd.app","team_id":"ABCD123456","bundle_id":"org.example.app"});
+    for plan in [
+        input.to_string(),
+        String::from("{}"),
+        String::from("private-invalid-text"),
+    ] {
+        let mut child = f
+            .command()
+            .args([
+                "tab",
+                "--refresh",
+                "--cask",
+                "--json",
+                "--expect-stdin",
+                "selfupd",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(plan.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        assert!(!stdout(&out).contains(&plan) && !stderr(&out).contains(&plan));
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["casks"][0]["status"], "error");
+    }
+    for names in [&["selfupd", "other"][..], &["acme/tools/selfupd"]] {
+        assert!(
+            !f.command()
+                .args(["tab", "--refresh", "--cask", "--expect-stdin"])
+                .args(names)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    assert_eq!(std::fs::read(tab).unwrap(), before);
+}
+
+#[test]
 fn tab_refresh_checks_all_arguments_before_writing() {
     let fixture = self_updated_app("3.0");
     let receipt = fixture

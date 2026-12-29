@@ -662,6 +662,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "bzip2",
+ "core-foundation",
  "ferment-rb",
  "ferment-reloc",
  "filetime",
