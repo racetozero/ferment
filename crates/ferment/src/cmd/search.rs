@@ -141,14 +141,11 @@ fn decorate(name: &str, installed: bool, deprecated: bool, disabled: bool) -> St
 fn full_names_like(core: &[&str], taps: &[names::TapItem], raw: &str) -> Vec<String> {
     let full_names: Vec<String> = taps.iter().map(|item| item.full_name()).collect();
     // Equally close words keep this order.
-    let mut seen: HashSet<&str> = HashSet::new();
-    let words: Vec<&str> = core
+    let words = core
         .iter()
         .copied()
         .chain(taps.iter().map(|item| item.name.as_str()))
-        .chain(full_names.iter().map(String::as_str))
-        .filter(|word| seen.insert(word))
-        .collect();
+        .chain(full_names.iter().map(String::as_str));
     let mut found = Vec::new();
     for word in spell::correct(words, raw) {
         if core.contains(&word) || word.contains('/') {
@@ -214,7 +211,7 @@ fn search_formulae(index: &Index, paths: &Paths, query: &Query, raw: &str) -> Ve
         }
     }
     let listed: HashSet<String> = results.iter().cloned().collect();
-    let installed: HashSet<String> = ferment_core::cellar::installed_formulae(paths)
+    let racks: HashSet<String> = ferment_core::cellar::rack_names(paths)
         .into_iter()
         .collect();
     // With many hits, find the few records that name the other platform in
@@ -237,8 +234,7 @@ fn search_formulae(index: &Index, paths: &Paths, query: &Query, raw: &str) -> Ve
             }
             // A rack from another tap under the same name does not install
             // the core formula.
-            let installed =
-                installed.contains(target) && installed::core_rack(paths, target).is_some();
+            let installed = racks.contains(target) && installed::core_rack(paths, target).is_some();
             let suspect = suspects
                 .as_ref()
                 .is_none_or(|suspects| suspects.contains(&id));
@@ -374,26 +370,22 @@ pub fn search_descriptions(
             _ => hit(token, desc) || query.matches(index.cask_name(id)),
         };
         // Display names beyond the first are only in the record.
-        let record = if quick || field != Field::Description {
-            index.cask_record(id).ok()
+        let names = if quick || field != Field::Description {
+            index.cask_names(id).ok()
         } else {
             None
         };
-        let all_names = record.as_ref().map_or_else(
-            || index.cask_name(id).to_owned(),
-            |record| record.names.join(", "),
-        );
         let matched = quick
             || (field != Field::Description
-                && record
-                    .as_ref()
-                    .is_some_and(|r| r.names.iter().any(|n| query.matches(n))));
+                && names.iter().flatten().any(|name| query.matches(name)));
         if !matched {
             continue;
         }
         if desc.is_empty() && !show_missing {
             continue;
         }
+        let all_names =
+            names.map_or_else(|| index.cask_name(id).to_owned(), |names| names.join(", "));
         let desc = if desc.is_empty() {
             "[no description]"
         } else {

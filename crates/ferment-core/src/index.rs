@@ -457,6 +457,18 @@ impl Index {
             .with_context(|| format!("parse the API record of cask {}", self.cask_token(id)))
     }
 
+    /// The display names of a cask. Reads less than [`Index::cask_record`].
+    pub fn cask_names(&self, id: CaskId) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Names {
+            #[serde(default)]
+            names: Vec<String>,
+        }
+        let names: Names = serde_json::from_slice(&self.cask_json(id)?)
+            .with_context(|| format!("parse the API record of cask {}", self.cask_token(id)))?;
+        Ok(names.names)
+    }
+
     /// Formulae that list `id` as a dependency (any tag), in table order.
     pub fn formula_dependents(
         &self,
