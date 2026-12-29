@@ -30,6 +30,8 @@ mod tap;
 mod uninstall;
 mod vulns;
 
+const DOCS_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/main/README.md");
+
 /// State shared by every command. The package index is opened lazily so
 /// commands that never need it (such as `--prefix` or `list`) never read it.
 pub struct Ctx {

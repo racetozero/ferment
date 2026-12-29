@@ -1702,7 +1702,10 @@ pub fn home(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
     let named = args.named()?;
     let mut targets: Vec<(String, String)> = Vec::new();
     if named.is_empty() {
-        targets.push(("Homebrew".to_owned(), "https://brew.sh".to_owned()));
+        targets.push((
+            "ferment".to_owned(),
+            env!("CARGO_PKG_REPOSITORY").to_owned(),
+        ));
     } else {
         let paths = ctx.config.paths.clone();
         let index = ctx.index()?;

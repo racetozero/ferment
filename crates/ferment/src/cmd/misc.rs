@@ -278,7 +278,7 @@ pub fn analytics(_: &mut Ctx, args: &mut Args) -> Result<u8> {
     }
 }
 
-/// `fm docs`: open Homebrew's documentation with `HOMEBREW_BROWSER`, else
+/// `fm docs`: open ferment's README with `HOMEBREW_BROWSER`, else
 /// `open` (macOS) or `xdg-open` (Linux).
 pub fn docs(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
     args.named()?;
@@ -292,7 +292,7 @@ pub fn docs(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
                 "xdg-open".to_owned()
             }
         });
-    let url = "https://docs.brew.sh";
+    let url = super::DOCS_URL;
     let status = std::process::Command::new(&browser)
         .arg(url)
         .status()

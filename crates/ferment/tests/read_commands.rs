@@ -780,6 +780,33 @@ fn search_matches_names_and_fails_without_hits() {
 }
 
 #[test]
+fn home_docs_and_man_point_to_ferment() {
+    let fixture = Fixture::new();
+    let open = |args: &[&str]| {
+        let out = fixture.run_env(args, "HOMEBREW_BROWSER", "/bin/echo");
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let repo = env!("CARGO_PKG_REPOSITORY");
+    for command in ["home", "homepage"] {
+        assert_eq!(
+            open(&[command]),
+            format!("Opening ferment homepage\n{repo}\n")
+        );
+    }
+    let docs = format!("{repo}/blob/main/README.md");
+    assert_eq!(open(&["docs"]), format!("{docs}\n"));
+    let man = stdout(&fixture.run(&["man"]));
+    assert!(man.contains(&docs));
+    assert!(man.contains("https://docs.brew.sh"));
+
+    let packages = open(&["home", "foo", "app"]);
+    assert!(packages.contains("https://foo.example\n"));
+    assert!(packages.contains("https://app.example\n"));
+    assert!(!packages.contains(repo));
+}
+
+#[test]
 fn info_json_uses_brew_key_order_and_installed_state() {
     let fixture = Fixture::new();
     fixture.keg("foo", "1.2_1", true, true, &["libbar"]);
