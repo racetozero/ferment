@@ -141,8 +141,8 @@ fn install(ctx: &mut Ctx, path: &Path, no_upgrade: bool) -> Result<u8> {
     let outdated: Vec<String> = if no_upgrade {
         Vec::new()
     } else {
-        let config = ctx.config.clone();
-        ferment_core::install::outdated_names(&config, ctx.index()?)
+        let racks = ferment_core::query::installed::racks(&ctx.config.paths);
+        ferment_core::install::outdated_names(&racks, ctx.index()?)
     };
     // brew applies `trusted: true` before anything loads the entries.
     let paths = ctx.config.paths.clone();
@@ -302,8 +302,8 @@ fn check(ctx: &mut Ctx, path: &Path, no_upgrade: bool, verbose: bool) -> Result<
     let outdated: Vec<String> = if no_upgrade {
         Vec::new()
     } else {
-        let config = ctx.config.clone();
-        ferment_core::install::outdated_names(&config, ctx.index()?)
+        let racks = ferment_core::query::installed::racks(&ctx.config.paths);
+        ferment_core::install::outdated_names(&racks, ctx.index()?)
     };
     let mut missing = Vec::new();
     for entry in &entries {
@@ -356,11 +356,8 @@ fn dump(ctx: &mut Ctx, path: &Path, force: bool, describe: bool) -> Result<u8> {
         out.push_str(&format!("tap \"{}\"\n", tap.full()));
     }
     // Formulae installed on request ("leaves" in brew's dump sense).
-    for name in cellar::installed_formulae(&paths) {
-        let Some(keg) = cellar::current_keg(&paths, &name) else {
-            continue;
-        };
-        let receipt = keg.receipt();
+    for rack in ferment_core::query::installed::racks(&paths) {
+        let (name, receipt) = (&rack.name, rack.receipt());
         if receipt
             .as_ref()
             .is_some_and(|receipt| !receipt.on_request())
@@ -376,7 +373,7 @@ fn dump(ctx: &mut Ctx, path: &Path, force: bool, describe: bool) -> Result<u8> {
         };
         if describe
             && let Ok(index) = ctx.index()
-            && let Some(id) = index.formula_id(&name)
+            && let Some(id) = index.formula_id(name)
             && !index.formula_desc(id).is_empty()
         {
             out.push_str(&format!("# {}\n", index.formula_desc(id)));

@@ -8,13 +8,15 @@ use anyhow::{Context as _, Result};
 use ferment_core::cellar;
 use ferment_core::config::{Os, Paths};
 use ferment_core::index::{self, formula_flags};
+use ferment_core::query::installed::{self, Rack};
 use ferment_core::services::sh_quote;
 use ferment_core::ui;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::IsTerminal as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 /// How to fix a finding: free text, and the commands it suggests.
@@ -87,6 +89,7 @@ struct Doctor<'a> {
     path_entries: Vec<String>,
     uid: u32,
     groups: Option<Vec<u32>>,
+    racks: Option<Rc<Vec<Rack>>>,
 }
 
 impl Doctor<'_> {
@@ -191,18 +194,11 @@ impl Doctor<'_> {
         self.paths.prefix.join("bin").to_string_lossy().into_owned()
     }
 
-    fn installed_core(&mut self) -> Vec<(String, cellar::Keg)> {
-        cellar::installed_formulae(&self.paths)
-            .into_iter()
-            .filter_map(|name| {
-                let keg = cellar::current_keg(&self.paths, &name)?;
-                let tap = keg
-                    .receipt()
-                    .and_then(|receipt| receipt.tap().map(str::to_owned));
-                tap.is_none_or(|tap| tap == "homebrew/core")
-                    .then_some((name, keg))
-            })
-            .collect()
+    /// Every installed formula, read once for all checks.
+    fn racks(&mut self) -> Rc<Vec<Rack>> {
+        self.racks
+            .get_or_insert_with(|| Rc::new(installed::racks(&self.paths)))
+            .clone()
     }
 }
 
@@ -282,6 +278,7 @@ pub fn doctor(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         path_entries,
         uid,
         groups: None,
+        racks: None,
     };
     let mut failed = false;
     let mut findings: Vec<Finding> = Vec::new();
@@ -458,65 +455,31 @@ fn check_exist_directories(doctor: &mut Doctor<'_>) -> Option<Finding> {
     ))
 }
 
-/// Walk `dir` without following directory symlinks and collect symlinks
-/// whose target does not exist. Subdirectories go to `subdirs` when given
-/// (to spread the walk over threads), else they are walked here.
-fn broken_symlinks_in(
-    dir: &Path,
-    found: &mut Vec<PathBuf>,
-    mut subdirs: Option<&mut Vec<PathBuf>>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+/// The broken symlinks below `dir`. Links to directories are not followed.
+fn broken_symlinks_in(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        let path = entry.path();
-        if kind.is_symlink() {
+        if kind.is_dir() {
+            dirs.push(entry.path());
+        } else if kind.is_symlink() {
+            let path = entry.path();
             if !path.exists() {
                 found.push(path);
             }
-        } else if kind.is_dir() {
-            match subdirs.as_deref_mut() {
-                Some(subdirs) => subdirs.push(path),
-                None => broken_symlinks_in(&path, found, None),
-            }
         }
     }
+    found.extend(cellar::scan(&dirs, |dir| broken_symlinks_in(dir)).concat());
+    found
 }
 
 /// Every broken symlink under `dirs`, in brew's depth-first sorted order
 /// (`Path` ordering compares by component, which is that order).
 fn broken_symlinks(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut tasks = Vec::new();
-    for dir in dirs {
-        broken_symlinks_in(dir, &mut found, Some(&mut tasks));
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .min(16);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut found = Vec::new();
-                    loop {
-                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(dir) = tasks.get(at) else { break };
-                        broken_symlinks_in(dir, &mut found, None);
-                    }
-                    found
-                })
-            })
-            .collect();
-        for handle in handles {
-            found.extend(handle.join().unwrap_or_default());
-        }
-    });
+    let mut found = cellar::scan(dirs, |dir| broken_symlinks_in(dir)).concat();
     found.sort();
     found
 }
@@ -636,10 +599,10 @@ fn check_for_installed_developer_tools(doctor: &mut Doctor<'_>) -> Option<Findin
 fn check_for_unlinked_but_not_keg_only(doctor: &mut Doctor<'_>) -> Option<Finding> {
     let linked = doctor.paths.linked();
     let unlinked: Vec<String> = doctor
-        .installed_core()
-        .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| !linked.join(name).is_dir())
+        .racks()
+        .iter()
+        .filter(|rack| rack.tap().is_none() && !linked.join(&rack.name).is_dir())
+        .map(|rack| rack.name.clone())
         .collect();
     if unlinked.is_empty() {
         return None;
@@ -674,35 +637,33 @@ fn check_deprecated_disabled(doctor: &mut Doctor<'_>) -> Option<Finding> {
     if !doctor.paths.cellar.exists() {
         return None;
     }
-    let installed = doctor.installed_core();
+    let racks = doctor.racks();
+    let installed: Vec<&Rack> = racks.iter().filter(|rack| rack.tap().is_none()).collect();
     let index = super::services::cached_index(doctor.ctx)?;
-    let flagged: Vec<(String, cellar::Keg)> = installed
+    let flagged: Vec<&Rack> = installed
         .iter()
-        .filter(|(name, _)| {
-            index.formula_id(name).is_some_and(|id| {
+        .filter(|rack| {
+            index.formula_id(&rack.name).is_some_and(|id| {
                 index.formula_flags(id) & (formula_flags::DEPRECATED | formula_flags::DISABLED) != 0
             })
         })
-        .cloned()
+        .copied()
         .collect();
     if flagged.is_empty() {
         return None;
     }
     // Names other installed formulae depend on at run time.
     let mut needed: BTreeSet<String> = BTreeSet::new();
-    for (_, keg) in &installed {
-        for dep in keg
-            .receipt()
-            .and_then(|r| r.runtime_dependencies)
-            .unwrap_or_default()
-        {
-            needed.insert(dep.full_name.rsplit('/').next().unwrap_or("").to_owned());
+    for rack in &installed {
+        for full_name in rack.runtime_dependency_names().unwrap_or_default() {
+            needed.insert(installed::short_name(full_name).to_owned());
         }
     }
     let mut replacements = Vec::new();
     let mut dependencies = Vec::new();
-    for (name, keg) in flagged {
-        let as_dependency = keg.receipt().is_some_and(|receipt| !receipt.on_request());
+    for rack in flagged {
+        let name = rack.name.clone();
+        let as_dependency = rack.receipt().is_some_and(|receipt| !receipt.on_request());
         match (as_dependency, needed.contains(&name)) {
             // `fm autoremove` removes it; nothing to do.
             (true, false) => {}
@@ -762,24 +723,22 @@ fn check_missing_deps(doctor: &mut Doctor<'_>) -> Option<Finding> {
     }
     let present = |name: &str| paths.cellar.join(name).is_dir() || paths.opt().join(name).is_dir();
     let mut missing: Vec<(String, Vec<String>)> = Vec::new();
-    for name in cellar::installed_formulae(&paths) {
-        let Some(keg) = cellar::current_keg(&paths, &name) else {
-            continue;
-        };
-        let receipt = keg.receipt();
-        let full_name = match receipt.as_ref().and_then(|r| r.tap()) {
-            Some(tap) if tap != "homebrew/core" => format!("{tap}/{name}"),
-            _ => name.clone(),
-        };
-        let deps: Vec<String> = receipt
-            .and_then(|receipt| receipt.runtime_dependencies)
-            .unwrap_or_default()
+    let racks = doctor.racks();
+    let names: HashSet<&str> = racks.iter().map(|rack| rack.name.as_str()).collect();
+    for rack in racks.iter() {
+        let deps: Vec<String> = rack
+            .receipt()
+            .and_then(|receipt| receipt.runtime_dependencies.as_ref())
             .into_iter()
-            .map(|dep| dep.full_name)
-            .filter(|full| !present(full.rsplit('/').next().unwrap_or(full)))
+            .flatten()
+            .map(|dep| dep.full_name.clone())
+            .filter(|full| {
+                let short = installed::short_name(full);
+                !names.contains(short) && !present(short)
+            })
             .collect();
         if !deps.is_empty() {
-            missing.push((full_name, deps));
+            missing.push((rack.full_name(), deps));
         }
     }
     if missing.is_empty() {

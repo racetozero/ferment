@@ -6,6 +6,7 @@
 use super::Ctx;
 use crate::args::Args;
 use anyhow::{Context as _, Result, bail};
+use ferment_core::cellar;
 use ferment_core::config::Paths;
 use ferment_core::query::installed::{self, InstalledCask, Rack};
 use ferment_core::query::term;
@@ -530,7 +531,7 @@ pub fn list(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         let mut failed = false;
         if !cask_flag {
             let mut racks: Vec<String> = if named.is_empty() {
-                ferment_core::cellar::installed_formulae(&paths)
+                cellar::rack_names(&paths)
             } else {
                 named
                     .iter()
@@ -543,20 +544,29 @@ pub fn list(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
                     .collect()
             };
             racks.sort();
-            for name in racks {
+            let kegs = cellar::scan(&racks, |name| {
                 // Directory order, hidden kegs included, as Ruby's `subdirs`.
-                let rack = paths.cellar.join(&name);
-                let kegs: Vec<String> = std::fs::read_dir(&rack)
-                    .map(|read| {
-                        read.flatten()
-                            .filter(|entry| entry.path().is_dir())
-                            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                            .collect()
+                let mut empty = true;
+                let kegs: Vec<String> = std::fs::read_dir(paths.cellar.join(name))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|entry| {
+                        let keg = entry.file_name().to_string_lossy().into_owned();
+                        empty &= keg.starts_with('.');
+                        let is_dir = entry.file_type().is_ok_and(|kind| {
+                            kind.is_dir() || (kind.is_symlink() && entry.path().is_dir())
+                        });
+                        is_dir.then_some(keg)
                     })
-                    .unwrap_or_default();
-                if multiple && kegs.len() < 2 {
+                    .collect();
+                // brew ignores an empty rack, unless it was asked for.
+                (!empty || !named.is_empty()).then_some(kegs)
+            });
+            for (name, kegs) in racks.iter().zip(kegs) {
+                let Some(kegs) = kegs.filter(|kegs| !multiple || kegs.len() > 1) else {
                     continue;
-                }
+                };
                 writeln!(out, "{name} {}", kegs.join(" "))?;
             }
         }

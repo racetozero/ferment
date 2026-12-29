@@ -5,6 +5,7 @@
 use crate::cellar::{self, Keg};
 use crate::config::{Arch, Config, Os, Paths};
 use crate::link::{self, LinkOptions};
+use crate::query::installed::Rack;
 use crate::ui;
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -1994,35 +1995,29 @@ pub fn install_formula(
     Ok(keg)
 }
 
-/// Installed formulae that came from a tap (receipt `source.tap` is not
+/// The `racks` that came from a tap (receipt `source.tap` is not
 /// `homebrew/core`), as `(full name, installed version, tap version)` for
 /// those whose tap file now has a newer version.
-pub fn outdated_formulae(config: &Config) -> Vec<(String, String, String)> {
+pub fn outdated_formulae<'a>(
+    config: &Config,
+    racks: impl IntoIterator<Item = &'a Rack>,
+) -> Vec<(String, String, String)> {
     let paths = &config.paths;
     let host = host(config);
     let mut outdated = Vec::new();
-    for name in cellar::installed_formulae(paths) {
-        let Some(keg) = cellar::current_keg(paths, &name) else {
+    for rack in racks {
+        let (name, keg) = (&rack.name, rack.current());
+        let Some(tap_name) = rack.tap().and_then(TapName::parse) else {
             continue;
         };
-        let Some(receipt) = keg.receipt() else {
-            continue;
-        };
-        let Some(tap_name) = receipt
-            .tap()
-            .filter(|tap| *tap != "homebrew/core")
-            .and_then(TapName::parse)
-        else {
-            continue;
-        };
-        let Some(file) = find_formula_file(paths, &tap_name, &name) else {
+        let Some(file) = find_formula_file(paths, &tap_name, name) else {
             continue;
         };
         let Ok(source) = std::fs::read_to_string(&file) else {
             continue;
         };
         let Ok(def) =
-            ferment_rb::load_formula_file(&source, &file, &tap_name.path(paths), &name, &host)
+            ferment_rb::load_formula_file(&source, &file, &tap_name.path(paths), name, &host)
         else {
             continue;
         };

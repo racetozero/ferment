@@ -4,6 +4,7 @@ use super::Ctx;
 use super::search::{self, Field, Query};
 use crate::args::Args;
 use anyhow::{Context as _, Result, bail};
+use ferment_core::cellar;
 use ferment_core::query::installed::{self, Rack};
 use ferment_core::query::json;
 use ferment_core::query::names::{self, Only, Package};
@@ -352,9 +353,9 @@ mod human {
         let index = ctx.index()?;
         let name = index.formula_name(id);
         let record: Value = serde_json::from_slice(&index.formula_json(id)?)?;
-        let json = json::formula(&config, index, id)?;
-        let get = |key: &str| json.get(key);
         let rack = installed::core_rack(&paths, name);
+        let json = json::formula(&config, index, id, rack.as_ref())?;
+        let get = |key: &str| json.get(key);
         let installed = rack.is_some();
         let outdated = rack
             .as_ref()
@@ -1512,7 +1513,8 @@ fn print_json(
     if named.is_empty() && !installed_flag {
         if only.formulae() {
             for id in 0..index.formula_count() {
-                formulae.push(json::formula(&config, index, id)?);
+                let rack = installed::core_rack(&paths, index.formula_name(id));
+                formulae.push(json::formula(&config, index, id, rack.as_ref())?);
             }
         }
         if only.casks() && version == "v2" {
@@ -1522,15 +1524,20 @@ fn print_json(
         }
     } else if installed_flag && named.is_empty() {
         if only.formulae() {
-            for rack in installed::racks(&paths) {
-                match (rack.tap(), index.formula_id(&rack.name)) {
-                    (None, Some(id)) => formulae.push(json::formula(&config, index, id)?),
-                    _ => formulae.push(
-                        ferment_core::tap::load_formula(&config, &rack.full_name(), true)
-                            .map(|formula| json::tap_formula(&config, &formula))
-                            .unwrap_or_else(|_| json::installed_tap_formula(&rack)),
-                    ),
-                }
+            let racks = installed::racks(&paths);
+            let core = cellar::scan(&racks, |rack| {
+                let id = index
+                    .formula_id(&rack.name)
+                    .filter(|_| rack.tap().is_none())?;
+                Some(json::formula(&config, index, id, Some(rack)))
+            });
+            for (rack, core) in racks.iter().zip(core) {
+                formulae.push(match core {
+                    Some(json) => json?,
+                    None => ferment_core::tap::load_formula(&config, &rack.full_name(), true)
+                        .map(|formula| json::tap_formula(&config, &formula))
+                        .unwrap_or_else(|_| json::installed_tap_formula(rack)),
+                });
             }
         }
         if only.casks() && version == "v2" {
@@ -1579,7 +1586,10 @@ fn print_json(
                 }
             };
             match resolved {
-                Package::Formula(id) => formulae.push(json::formula(&config, index, id)?),
+                Package::Formula(id) => {
+                    let rack = installed::core_rack(&paths, index.formula_name(id));
+                    formulae.push(json::formula(&config, index, id, rack.as_ref())?);
+                }
                 Package::Cask(id) => casks.push(json::cask(&config, index, id)?),
                 Package::Installed { name, full_name } => {
                     match ferment_core::tap::load_formula(&config, &full_name, true) {

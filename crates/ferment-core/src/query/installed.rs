@@ -3,8 +3,8 @@
 
 use crate::cellar::{self, Keg, Receipt};
 use crate::config::Paths;
-use std::cell::OnceCell;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 /// One installed formula: `Cellar/<name>` with at least one keg.
 pub struct Rack {
@@ -14,7 +14,7 @@ pub struct Rack {
     pub opt: Option<String>,
     pub linked: Option<String>,
     pub pinned: Option<String>,
-    receipt: OnceCell<Option<Receipt>>,
+    receipt: OnceLock<Option<Receipt>>,
 }
 
 impl Rack {
@@ -29,7 +29,7 @@ impl Rack {
             opt: cellar::opt_version(paths, name),
             linked: cellar::linked_version(paths, name),
             pinned: cellar::pinned_version(paths, name),
-            receipt: OnceCell::new(),
+            receipt: OnceLock::new(),
         })
     }
 
@@ -100,10 +100,15 @@ pub fn core_rack(paths: &Paths, name: &str) -> Option<Rack> {
 
 /// Every installed formula, sorted by rack name.
 pub fn racks(paths: &Paths) -> Vec<Rack> {
-    cellar::installed_formulae(paths)
-        .iter()
-        .filter_map(|name| Rack::read(paths, name))
-        .collect()
+    cellar::scan(&cellar::rack_names(paths), |name| {
+        let rack = Rack::read(paths, name)?;
+        // Nearly every caller asks for the receipt: read it on this thread.
+        rack.receipt();
+        Some(rack)
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// The last component of `user/repo/name`.
@@ -184,13 +189,10 @@ impl InstalledCask {
             return None;
         }
         let civil = jiff::civil::DateTime::strptime("%Y%m%d%H%M%S", digits).ok()?;
-        // brew wrote the name in local time; read the zone from /etc/localtime.
-        let zone = std::fs::read("/etc/localtime")
-            .ok()
-            .and_then(|data| jiff::tz::TimeZone::tzif("localtime", &data).ok())
-            .unwrap_or(jiff::tz::TimeZone::UTC);
+        // brew wrote the name in local time.
         Some(
-            zone.to_ambiguous_timestamp(civil)
+            super::term::LOCAL_ZONE
+                .to_ambiguous_timestamp(civil)
                 .compatible()
                 .ok()?
                 .as_second(),
@@ -243,7 +245,6 @@ pub fn rack_installed(paths: &Paths, name: &str) -> bool {
 /// inode's size once, and counts a symlink to a directory as a directory.
 /// Returns `(files, bytes)`.
 pub fn disk_usage(path: &std::path::Path) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt as _;
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return (0, 0);
     };
@@ -261,33 +262,9 @@ pub fn disk_usage(path: &std::path::Path) -> (u64, u64) {
             std::fs::symlink_metadata(&root).map_or(0, |meta| meta.len()),
         );
     }
-    let mut files = 0;
-    let mut bytes = std::fs::symlink_metadata(&root).map_or(0, |meta| meta.len());
-    let mut seen = std::collections::HashSet::new();
-    let mut stack = vec![root];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            let path = entry.path();
-            if meta.is_dir() {
-                bytes += meta.len();
-                stack.push(path);
-            } else if meta.file_type().is_symlink() && path.is_dir() {
-                bytes += meta.len();
-            } else {
-                if entry.file_name() != ".DS_Store" {
-                    files += 1;
-                }
-                if seen.insert((meta.dev(), meta.ino())) {
-                    bytes += meta.len();
-                }
-            }
-        }
-    }
-    (files, bytes)
+    let own = std::fs::symlink_metadata(&root).map_or(0, |meta| meta.len());
+    let (names, bytes, _) = cellar::tree_usage(&root, true);
+    (names, own + bytes)
 }
 
 /// brew's `Pathname#abv`: `1,234 files, 5.6MB`, or just the size for one file.

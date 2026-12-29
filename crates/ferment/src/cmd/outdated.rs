@@ -63,13 +63,15 @@ pub fn outdated(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
     let index = ctx.index()?;
 
     let mut racks: Vec<(Rack, u32)> = Vec::new();
+    // Tap formulae are not in the index; their tap's Ruby file has the version.
+    let mut tapped: Vec<Rack> = Vec::new();
     let mut casks: Vec<(InstalledCask, u32)> = Vec::new();
     if named.is_empty() {
         if only.formulae() {
             for rack in installed::racks(&paths) {
-                if rack.tap().is_none()
-                    && let Some(id) = index.formula_id(&rack.name)
-                {
+                if rack.tap().is_some() {
+                    tapped.push(rack);
+                } else if let Some(id) = index.formula_id(&rack.name) {
                     racks.push((rack, id));
                 }
             }
@@ -107,19 +109,16 @@ pub fn outdated(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         .iter()
         .filter_map(|(rack, id)| outdated::formula(index, rack, *id))
         .collect();
-    // Tap formulae are not in the index; their tap's Ruby file has the version.
-    if named.is_empty() && only.formulae() {
-        for (full, installed, latest) in ferment_core::tap::outdated_formulae(&config) {
-            let short = full.rsplit('/').next().unwrap_or(&full).to_owned();
-            let pinned_version = ferment_core::cellar::pinned_version(&paths, &short);
-            formulae.push(Outdated {
-                name: full,
-                installed_versions: vec![installed],
-                current_version: latest,
-                pinned: pinned_version.is_some(),
-                pinned_version,
-            });
-        }
+    for (full, installed, latest) in ferment_core::tap::outdated_formulae(&config, &tapped) {
+        let short = full.rsplit('/').next().unwrap_or(&full).to_owned();
+        let pinned_version = ferment_core::cellar::pinned_version(&paths, &short);
+        formulae.push(Outdated {
+            name: full,
+            installed_versions: vec![installed],
+            current_version: latest,
+            pinned: pinned_version.is_some(),
+            pinned_version,
+        });
     }
     formulae.sort_by(|a, b| installed::short_name(&a.name).cmp(installed::short_name(&b.name)));
     let mut cask_entries: Vec<Outdated> = casks

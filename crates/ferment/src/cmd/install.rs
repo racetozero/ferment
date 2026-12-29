@@ -478,11 +478,12 @@ pub fn upgrade(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         let formulae: Vec<String> = if cask_only {
             Vec::new()
         } else {
-            install::outdated_names(&config, index)
+            let racks = ferment_core::query::installed::racks(&config.paths);
+            install::outdated_names(&racks, index)
                 .into_iter()
                 .filter(|name| cellar::pinned_version(&config.paths, name).is_none())
                 .chain(
-                    ferment_core::tap::outdated_formulae(&config)
+                    ferment_core::tap::outdated_formulae(&config, &racks)
                         .into_iter()
                         .map(|(full, _, _)| full)
                         .filter(|full| {

@@ -111,21 +111,19 @@ pub fn remove_keg(paths: &Paths, keg: &Keg, quiet: bool) -> Result<()> {
 fn dependents(ctx: &mut Ctx, targets: &HashSet<String>) -> Result<HashMap<String, Vec<String>>> {
     let paths = ctx.config.paths.clone();
     let mut required: HashMap<String, Vec<String>> = HashMap::new();
-    for name in cellar::installed_formulae(&paths) {
-        if targets.contains(&name) {
+    for rack in ferment_core::query::installed::racks(&paths) {
+        let name = &rack.name;
+        if targets.contains(name) {
             continue;
         }
-        let Some(keg) = cellar::current_keg(&paths, &name) else {
-            continue;
-        };
-        let deps: Vec<String> = match keg
+        let deps: Vec<String> = match rack
             .receipt()
-            .and_then(|receipt| receipt.runtime_dependency_racks())
+            .and_then(cellar::Receipt::runtime_dependency_racks)
         {
             Some(deps) => deps,
             None => {
                 let index = ctx.index()?;
-                match index.resolve_formula(&name) {
+                match index.resolve_formula(name) {
                     Some(id) => install::runtime_closure(index, id)?
                         .into_iter()
                         .map(|(dep, _)| index.formula_name(dep).to_owned())

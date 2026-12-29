@@ -13,6 +13,7 @@
 //! `--greedy`/`--greedy-auto-updates`).
 
 use crate::cask::record::Artifact;
+use crate::cellar::Receipt;
 use crate::index::{CaskId, FormulaId, Index, cask_flags, formula_flags};
 use crate::query::installed::{InstalledCask, Rack};
 use crate::version::{PkgVersion, Version};
@@ -29,9 +30,13 @@ pub struct Outdated {
     pub pinned_version: Option<String>,
 }
 
-/// The receipt's `source.versions.version_scheme` of a keg.
-fn keg_scheme(keg: &crate::cellar::Keg) -> u32 {
-    keg.receipt().map_or(0, |receipt| receipt.version_scheme())
+/// The receipt's `source.versions.version_scheme` of a keg of `rack`.
+fn keg_scheme(rack: &Rack, keg: &crate::cellar::Keg) -> u32 {
+    if keg == rack.current() {
+        rack.receipt().map_or(0, Receipt::version_scheme)
+    } else {
+        keg.receipt().map_or(0, |receipt| receipt.version_scheme())
+    }
 }
 
 /// The outdated kegs of an installed formula, oldest first; empty when the
@@ -43,8 +48,11 @@ pub fn outdated_kegs(index: &Index, rack: &Rack, id: FormulaId) -> Vec<String> {
     let latest_scheme = index.formula_version_scheme(id);
     let latest = PkgVersion::parse(&index.formula_pkg_version(id));
     let latest_text = index.formula_pkg_version(id);
-    let mut kegs: Vec<(u32, &crate::cellar::Keg)> =
-        rack.kegs.iter().map(|keg| (keg_scheme(keg), keg)).collect();
+    let mut kegs: Vec<(u32, &crate::cellar::Keg)> = rack
+        .kegs
+        .iter()
+        .map(|keg| (keg_scheme(rack, keg), keg))
+        .collect();
     for (scheme, keg) in &kegs {
         if Version::new(&keg.version).is_head() {
             return Vec::new();
