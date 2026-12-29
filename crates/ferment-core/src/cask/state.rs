@@ -162,6 +162,14 @@ pub fn receipt_artifacts(receipt: &Value) -> Option<Vec<Artifact>> {
     Some(artifacts)
 }
 
+pub(super) fn uninstall_artifacts(artifacts: &[Artifact]) -> Vec<Value> {
+    artifacts
+        .iter()
+        .filter(|artifact| artifact.has_uninstall_phase())
+        .map(Artifact::to_receipt)
+        .collect()
+}
+
 /// Everything recorded in `INSTALL_RECEIPT.json`.
 pub struct ReceiptInput<'a> {
     pub homebrew_version: &'a str,
@@ -196,12 +204,6 @@ pub fn build_receipt(input: &ReceiptInput<'_>) -> Value {
     if !input.formula_dependencies.is_empty() {
         dependencies.insert("formula".into(), entries(input.formula_dependencies));
     }
-    let uninstall: Vec<Value> = input
-        .artifacts
-        .iter()
-        .filter(|artifact| artifact.has_uninstall_phase())
-        .map(Artifact::to_receipt)
-        .collect();
     let os_version = input
         .macos_version
         .map(|(major, minor)| format!("macOS {major}.{minor}"));
@@ -229,7 +231,7 @@ pub fn build_receipt(input: &ReceiptInput<'_>) -> Value {
         "runtime_dependencies": dependencies,
         "source": source,
         "arch": input.arch,
-        "uninstall_artifacts": uninstall,
+        "uninstall_artifacts": uninstall_artifacts(input.artifacts),
         "built_on": {
             "os": "Macintosh",
             "os_version": os_version,

@@ -17,6 +17,7 @@ pub mod fetch;
 pub mod flight;
 pub mod installer;
 pub mod record;
+pub mod refresh;
 pub mod state;
 pub mod steps;
 pub mod system;

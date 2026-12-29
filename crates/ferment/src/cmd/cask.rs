@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result, bail};
 use ferment_core::cask::installer::{self, Action, Greedy, Meta, OutdatedCask, Prepared};
 use ferment_core::cask::{self, CaskOptions, fetch, state};
 use ferment_core::install::{InstallOptions, Mode};
+use ferment_core::outdated::{self, AppStatus};
 use ferment_core::{tap, ui};
 use serde_json::Map;
 
@@ -222,6 +223,7 @@ struct Planned {
 /// install before `install` runs, which downloads what is still queued.
 pub struct Plan {
     planned: Vec<Planned>,
+    self_updates: Vec<OutdatedCask>,
     /// The formulae the casks depend on.
     formulae: Vec<String>,
     /// The download of each planned cask, or why it has none.
@@ -253,6 +255,7 @@ pub fn plan(
     let paths = config.paths.clone();
     let mut code = 0u8;
     let mut planned: Vec<Planned> = Vec::new();
+    let mut self_updates = Vec::new();
     let mut formulae: Vec<String> = Vec::new();
     {
         let index = ctx.index()?;
@@ -276,33 +279,6 @@ pub fn plan(
             let canonical = prepared.token.clone();
             if seen.contains(&canonical) {
                 continue;
-            }
-            // Flight blocks run from the cask's Ruby file: the tap's file, or
-            // homebrew/cask's source checked against the API's checksum.
-            if prepared.has_ruby_blocks() {
-                let source = if tap::split_full_name(&token).is_some() {
-                    tap::cask_ruby_source(&config, &token)
-                } else {
-                    index
-                        .resolve_cask(&canonical)
-                        .ok_or_else(|| anyhow::anyhow!("{canonical} is not in the package index"))
-                        .and_then(|id| ferment_core::source::core_cask(&config, index, id))
-                        .and_then(|path| {
-                            std::fs::read_to_string(&path).map_err(|error| {
-                                anyhow::anyhow!("read {}: {error}", path.display())
-                            })
-                        })
-                };
-                match source {
-                    Ok(source) => prepared.ruby_source = Some(source),
-                    Err(error) => {
-                        ui::error(&format!(
-                            "{canonical}: its preflight/postflight blocks need the cask's Ruby file: {error:#}"
-                        ));
-                        code = 1;
-                        continue;
-                    }
-                }
             }
             let installed = state::installed_version(&paths, &canonical);
             if mode == Mode::Reinstall
@@ -344,18 +320,31 @@ pub fn plan(
                         ));
                         None
                     } else if prepared.record.auto_updates == Some(true)
-                        && !ferment_core::outdated::auto_updates_outdated(
+                        && let status = outdated::auto_updates_status(
                             &prepared.record.raw_artifacts,
-                            &state::metadata_dir(&paths, &prepared.token),
+                            &state::metadata_dir(&paths, &canonical),
                             version,
                             &current,
                             true,
+                            !options.dry_run,
                         )
+                        && status != AppStatus::Outdated
                     {
-                        // The app updated itself to `current` or newer.
-                        ui::warn(&format!(
-                            "Not upgrading {canonical}, no newer app version was detected. To install {current} anyway, run `fm reinstall --cask {canonical}`"
-                        ));
+                        if status == AppStatus::SelfUpdated
+                            && !options.dry_run
+                            && !state::is_pinned(&paths, &canonical)
+                        {
+                            self_updates.push(OutdatedCask {
+                                token: canonical.clone(),
+                                install_name: token.clone(),
+                                installed: version.clone(),
+                                current,
+                            });
+                        } else {
+                            ui::warn(&format!(
+                                "Not upgrading {canonical}, no newer app version was detected. To install {current} anyway, run `fm reinstall --cask {canonical}`"
+                            ));
+                        }
                         None
                     } else if mode == Mode::Upgrade && state::is_pinned(&paths, &canonical) {
                         ui::warn(&format!(
@@ -369,6 +358,33 @@ pub fn plan(
             };
             seen.push(canonical.clone());
             let Some(action) = action else { continue };
+            // Flight blocks run from the cask's Ruby file: the tap's file, or
+            // homebrew/cask's source checked against the API's checksum.
+            if prepared.has_ruby_blocks() {
+                let source = if tap::split_full_name(&token).is_some() {
+                    tap::cask_ruby_source(&config, &token)
+                } else {
+                    index
+                        .resolve_cask(&canonical)
+                        .ok_or_else(|| anyhow::anyhow!("{canonical} is not in the package index"))
+                        .and_then(|id| ferment_core::source::core_cask(&config, index, id))
+                        .and_then(|path| {
+                            std::fs::read_to_string(&path).map_err(|error| {
+                                anyhow::anyhow!("read {}: {error}", path.display())
+                            })
+                        })
+                };
+                match source {
+                    Ok(source) => prepared.ruby_source = Some(source),
+                    Err(error) => {
+                        ui::error(&format!(
+                            "{canonical}: its preflight/postflight blocks need the cask's Ruby file: {error:#}"
+                        ));
+                        code = 1;
+                        continue;
+                    }
+                }
+            }
             if let Err(error) = prepared.check(&config) {
                 ui::error(&format!("{error:#}"));
                 code = 1;
@@ -445,6 +461,7 @@ pub fn plan(
     };
     Ok(Plan {
         planned,
+        self_updates,
         formulae,
         jobs,
         downloads,
@@ -458,6 +475,7 @@ impl Plan {
     pub fn install(self, ctx: &mut Ctx, options: &InstallOptions) -> Result<u8> {
         let Plan {
             planned,
+            self_updates,
             mut formulae,
             jobs,
             mut downloads,
@@ -467,6 +485,9 @@ impl Plan {
         } = self;
         let config = ctx.config.clone();
         let paths = config.paths.clone();
+        if !cask_options.dry_run {
+            code |= refresh(ctx, &self_updates)?;
+        }
         if planned.is_empty() {
             return Ok(code);
         }
@@ -559,15 +580,7 @@ impl Plan {
         let mut fetched = downloads.results.into_iter();
 
         let index = ctx.index()?;
-        let meta = Meta {
-            homebrew_version: index.meta.homebrew_version.clone(),
-            tap_git_head: Some(index.meta.cask_tap_git_head.clone())
-                .filter(|head| !head.is_empty()),
-            source_path: ferment_core::index::jws_path(
-                &config.paths.api_cache(),
-                &config.platform.bottle_tag(),
-            ),
-        };
+        let meta = Meta::from_index(&config, index);
         let mut caveats: Vec<(String, String)> = Vec::new();
         for (item, job) in planned.iter().zip(jobs) {
             let token = &item.prepared.token;
@@ -799,27 +812,29 @@ pub fn uninstall(
     Ok(code)
 }
 
-/// Outdated casks with their installed and current versions (pinned ones
-/// included), for `fm outdated --cask`.
-pub fn outdated(
-    ctx: &mut Ctx,
-    tokens: Option<&[String]>,
-    greedy: bool,
-    greedy_latest: bool,
-    greedy_auto: bool,
-) -> Result<Vec<OutdatedCask>> {
+/// Keep receipt-only changes separate from actual upgrades. A changed app
+/// or caskfile at execution time must never turn a refresh into an install.
+pub fn refresh(ctx: &mut Ctx, updates: &[OutdatedCask]) -> Result<u8> {
     let config = ctx.config.clone();
-    let index = ctx.index()?;
-    Ok(installer::outdated(
-        &config,
-        index,
-        tokens,
-        Greedy {
-            all: greedy,
-            latest: greedy_latest,
-            auto_updates: greedy_auto,
-        },
-    ))
+    let mut code = 0;
+    for item in updates {
+        let token = &item.token;
+        match cask::refresh::self_update(&config, ctx.index()?, item) {
+            Ok(true) if !ctx.quiet => ui::ohai(&format!(
+                "Refreshed {token} receipt ({} -> {})",
+                item.installed, item.current
+            )),
+            Ok(false) if !ctx.quiet => ui::warn(&format!(
+                "Skipping {token} receipt refresh: the installed definition could not be matched"
+            )),
+            Ok(_) => {}
+            Err(error) => {
+                ui::error(&format!("Could not refresh {token}: {error:#}"));
+                code = 1;
+            }
+        }
+    }
+    Ok(code)
 }
 
 /// Outdated, unpinned cask tokens for `fm upgrade` without names.
@@ -828,11 +843,19 @@ pub fn outdated_tokens(
     greedy: bool,
     greedy_latest: bool,
     greedy_auto: bool,
+    self_updates: Option<&mut Vec<OutdatedCask>>,
 ) -> Result<Vec<String>> {
-    let paths = ctx.config.paths.clone();
-    Ok(outdated(ctx, None, greedy, greedy_latest, greedy_auto)?
-        .into_iter()
-        .filter(|cask| !state::is_pinned(&paths, &cask.token))
-        .map(|cask| cask.install_name)
-        .collect())
+    let config = ctx.config.clone();
+    let greedy = Greedy {
+        all: greedy,
+        latest: greedy_latest,
+        auto_updates: greedy_auto,
+    };
+    Ok(
+        installer::upgrade_candidates(&config, ctx.index()?, None, greedy, self_updates)
+            .into_iter()
+            .filter(|cask| !state::is_pinned(&config.paths, &cask.token))
+            .map(|cask| cask.install_name)
+            .collect(),
+    )
 }

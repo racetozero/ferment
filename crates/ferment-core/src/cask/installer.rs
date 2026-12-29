@@ -36,6 +36,20 @@ pub struct Meta {
     pub source_path: PathBuf,
 }
 
+impl Meta {
+    pub fn from_index(config: &Config, index: &Index) -> Meta {
+        Meta {
+            homebrew_version: index.meta.homebrew_version.clone(),
+            tap_git_head: Some(index.meta.cask_tap_git_head.clone())
+                .filter(|head| !head.is_empty()),
+            source_path: crate::index::jws_path(
+                &config.paths.api_cache(),
+                &config.platform.bottle_tag(),
+            ),
+        }
+    }
+}
+
 /// A cask record resolved for this machine and these flags.
 #[derive(Debug, Clone)]
 pub struct Prepared {
@@ -674,11 +688,6 @@ fn stage_and_install(
     }
     std::fs::rename(&stage, staged)
         .with_context(|| format!("move the staged files into {}", staged.display()))?;
-    let caskfile = state::write_caskfile(paths, token, version, &json!({}))?;
-    if let Some(source) = &prepared.ruby_source {
-        let ruby = caskfile.with_extension("rb");
-        std::fs::write(&ruby, source).with_context(|| format!("write {}", ruby.display()))?;
-    }
 
     let env = Env {
         paths,
@@ -693,6 +702,12 @@ fn stage_and_install(
         skip_missing: false,
         upgrading: false,
     };
+    let caskfile = state::write_caskfile(paths, token, version, &prepared.installed_json(&env)?)?;
+    if let Some(source) = &prepared.ruby_source {
+        let ruby = caskfile.with_extension("rb");
+        std::fs::write(&ruby, source).with_context(|| format!("write {}", ruby.display()))?;
+    }
+
     // Any error from the first artifact to the receipt undoes the artifacts
     // installed so far, so a failed install leaves no app behind.
     let mut done: Vec<(&Artifact, bool)> = Vec::new();
@@ -946,6 +961,19 @@ pub fn outdated(
     tokens: Option<&[String]>,
     greedy: Greedy,
 ) -> Vec<OutdatedCask> {
+    upgrade_candidates(config, index, tokens, greedy, None)
+}
+
+/// A real upgrade also collects casks whose apps have updated themselves.
+/// Keep these out of the download queue, even when the app changes again.
+pub fn upgrade_candidates(
+    config: &Config,
+    index: &Index,
+    tokens: Option<&[String]>,
+    greedy: Greedy,
+    mut self_updates: Option<&mut Vec<OutdatedCask>>,
+) -> Vec<OutdatedCask> {
+    use crate::outdated::{self, AppStatus};
     let env_greedy = std::env::var_os("HOMEBREW_UPGRADE_GREEDY").is_some();
     let greedy_casks: Vec<String> = std::env::var("HOMEBREW_UPGRADE_GREEDY_CASKS")
         .unwrap_or_default()
@@ -1023,30 +1051,36 @@ pub fn outdated(
             all: greedy.all || named || env_greedy || greedy_casks.contains(&token),
             ..greedy
         };
-        let is_outdated =
-            crate::outdated::cask_candidate(flags, &installed, &current, greedy, |greedy_auto| {
-                let raw_artifacts = match id {
-                    Some(id) => index
-                        .cask_record(id)
-                        .map(|record| record.raw_artifacts)
-                        .unwrap_or_default(),
-                    None => tap_artifacts,
-                };
-                crate::outdated::auto_updates_outdated(
-                    &raw_artifacts,
-                    &state::metadata_dir(&config.paths, &token),
-                    &installed,
-                    &current,
-                    greedy_auto,
-                )
-            });
-        if is_outdated {
-            out.push(OutdatedCask {
-                token,
-                installed,
-                current,
-                install_name,
-            });
+        let status = outdated::cask_candidate(flags, &installed, &current, greedy, |greedy_auto| {
+            let raw_artifacts = match id {
+                Some(id) => index
+                    .cask_record(id)
+                    .map(|record| record.raw_artifacts)
+                    .unwrap_or_default(),
+                None => tap_artifacts,
+            };
+            outdated::auto_updates_status(
+                &raw_artifacts,
+                &state::metadata_dir(&config.paths, &token),
+                &installed,
+                &current,
+                greedy_auto,
+                self_updates.is_some(),
+            )
+        });
+        let candidate = OutdatedCask {
+            token,
+            installed,
+            current,
+            install_name,
+        };
+        if status == AppStatus::Outdated {
+            out.push(candidate);
+        } else if status == AppStatus::SelfUpdated
+            && let Some(updates) = &mut self_updates
+            && !state::is_pinned(&config.paths, &candidate.token)
+        {
+            updates.push(candidate);
         }
     }
     out
