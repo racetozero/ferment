@@ -217,27 +217,40 @@ pub(crate) fn class_s(name: &str) -> String {
 /// Paths the Ruby file `source` (at `file`) requires by a literal path
 /// relative to its own directory.
 fn required_paths(source: &str, file: &std::path::Path) -> Vec<PathBuf> {
-    const PATTERNS: &[&str] = &[
-        r#"require_relative\s*\(?\s*["']([^"'#\n]+)["']"#,
-        r#"require\s*\(?\s*File\.expand_path\(\s*["']([^"'#\n]+)["']\s*,\s*(?:__dir__|File\.dirname\(\s*__FILE__\s*\))\s*\)"#,
-        r#"require\s*\(?\s*File\.join\(\s*(?:__dir__|File\.dirname\(\s*__FILE__\s*\))\s*,\s*["']([^"'#\n]+)["']"#,
-        r#"require\s*\(?\s*["']#\{__dir__\}/([^"'\n]+)["']"#,
+    // `File.expand_path("../x", __FILE__)` is relative to the file itself,
+    // the others to its directory. Each pattern comes with a text that every
+    // match contains, so that most files need no regular expression.
+    const FROM_FILE: &str =
+        r#"require\s*\(?\s*File\.expand_path\(\s*["']([^"'#\n]+)["']\s*,\s*__FILE__\s*\)"#;
+    const PATTERNS: &[(&str, &str)] = &[
+        ("File.expand_path(", FROM_FILE),
+        (
+            "require_relative",
+            r#"require_relative\s*\(?\s*["']([^"'#\n]+)["']"#,
+        ),
+        (
+            "File.expand_path(",
+            r#"require\s*\(?\s*File\.expand_path\(\s*["']([^"'#\n]+)["']\s*,\s*(?:__dir__|File\.dirname\(\s*__FILE__\s*\))\s*\)"#,
+        ),
+        (
+            "File.join(",
+            r#"require\s*\(?\s*File\.join\(\s*(?:__dir__|File\.dirname\(\s*__FILE__\s*\))\s*,\s*["']([^"'#\n]+)["']"#,
+        ),
+        (
+            "#{__dir__}/",
+            r#"require\s*\(?\s*["']#\{__dir__\}/([^"'\n]+)["']"#,
+        ),
     ];
-    let base = file.parent().unwrap_or(file);
     let mut out = Vec::new();
-    // `File.expand_path("../x", __FILE__)` is relative to the file itself.
-    let from_file = regex::Regex::new(
-        r#"require\s*\(?\s*File\.expand_path\(\s*["']([^"'#\n]+)["']\s*,\s*__FILE__\s*\)"#,
-    )
-    .expect("require pattern");
-    for caps in from_file.captures_iter(source) {
-        let mut path = crate::interp::normalize(&file.join(&caps[1]));
-        if path.extension().is_none() {
-            path.set_extension("rb");
+    for (text, pattern) in PATTERNS {
+        if !source.contains(text) {
+            continue;
         }
-        out.push(path);
-    }
-    for pattern in PATTERNS {
+        let base = if *pattern == FROM_FILE {
+            file
+        } else {
+            file.parent().unwrap_or(file)
+        };
         let re = regex::Regex::new(pattern).expect("require pattern");
         for caps in re.captures_iter(source) {
             let mut path = crate::interp::normalize(&base.join(&caps[1]));
