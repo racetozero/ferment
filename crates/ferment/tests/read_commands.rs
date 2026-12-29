@@ -903,6 +903,36 @@ fn shellenv_does_not_duplicate_infopath() {
 }
 
 #[test]
+fn doctor_reports_the_active_prefix_and_path() {
+    let fixture = Fixture::new();
+    let bin = fixture.prefix().join("bin").display().to_string();
+    let check = ["doctor", "check_user_path_2"];
+    let ready = fixture.run_env(&check, "PATH", &bin);
+    assert!(ready.status.success(), "{}", stderr(&ready));
+    assert_eq!(stdout(&ready), "Your system is ready to ferment.\n");
+
+    let missing = fixture.run(&check);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr(&missing).contains(&format!("{bin} was not found in your PATH")));
+    assert!(stderr(&missing).contains("ferment maintainers"));
+
+    let prefix = fixture
+        .root
+        .join("a-longer-than-default-installation-prefix");
+    let warning = fixture
+        .command()
+        .env("FERMENT_PREFIX", &prefix)
+        .args(["doctor", "check_homebrew_prefix"])
+        .output()
+        .unwrap();
+    assert_eq!(warning.status.code(), Some(1));
+    assert!(stderr(&warning).contains(&prefix.display().to_string()));
+    assert!(!stderr(&warning).contains("uninstalling Homebrew"));
+    assert!(stdout(&warning).contains("Support-Tiers#tier-3"));
+    assert!(stdout(&warning).contains(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues")));
+}
+
+#[test]
 fn help_after_a_command_changes_nothing() {
     let fixture = Fixture::new();
     fixture.keg("lonely", "0.1", true, true, &[]);
