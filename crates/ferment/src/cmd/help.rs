@@ -64,6 +64,20 @@ tap package, and then ferment itself (set FERMENT_NO_SELF_UPDATE=1 to skip).
       --agent           One JSON line on stdout, for coding agents",
     ),
     (
+        &["tab"],
+        "Usage: fm tab (--installed-on-request|--no-installed-on-request) [--formula|--cask] name [...]
+       fm tab --refresh --cask [--json] cask [...]
+       fm tab --refresh --cask --expect-stdin [--json] cask
+
+Change whether a package was installed on request, or refresh named cask
+receipts for apps that updated themselves. Refresh uses only the cached
+index and local taps. It never installs or downloads a package.
+
+      --expect-stdin   Require one trusted JSON identity and version plan
+                       on stdin (macOS, official casks only, see README)
+      --json           With --refresh, report each cask and its receipt status",
+    ),
+    (
         &["uninstall", "remove", "rm"],
         "Usage: fm uninstall [options] formula|cask [...]
 

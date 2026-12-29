@@ -747,7 +747,274 @@ fn self_updated_app(short: &str) -> Fixture {
 }
 
 #[test]
-fn self_update_refreshes_only_during_a_real_upgrade_or_install() {
+fn tab_refresh_names_only_receipts_and_is_idempotent() {
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let fixture = self_updated_app("3.1");
+    fixture.keg("selfupd", "1", true, false, &[]);
+    let keg = fixture
+        .prefix()
+        .join("Cellar/selfupd/1/INSTALL_RECEIPT.json");
+    let original = fs::read(&keg).unwrap();
+    let root = fixture.prefix().join("Caskroom/selfupd");
+    let app = fixture.root.join("Applications/Selfupd.app");
+    let app_id = app.metadata().unwrap().ino();
+    let stage = root.join("2.0").metadata().unwrap().ino();
+    let listing = fixture.run(&["outdated", "--greedy"]);
+    assert!(listing.status.success() && !stdout(&listing).contains("selfupd"));
+    let output = fixture.run(&[
+        "tab",
+        "--refresh",
+        "--cask",
+        "--json",
+        "selfupd",
+        "homebrew/cask/selfupd",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report,
+        json!({"casks":[{"token":"selfupd","status":"refreshed","before":"2.0","after":"3.0"}]})
+    );
+    assert_eq!(app.metadata().unwrap().ino(), app_id);
+    assert_eq!(root.join("3.0").metadata().unwrap().ino(), stage);
+    assert!(root.join("3.0/Selfupd.app").is_symlink());
+    let receipt = root.join(".metadata/INSTALL_RECEIPT.json");
+    let id = receipt.metadata().unwrap().ino();
+    let saved: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    assert_eq!(saved["source"]["version"], "3.0");
+    let again = fixture.run(&["tab", "--refresh", "--cask", "selfupd", "--agent"]);
+    let reply: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert!(again.status.success() && reply["ok"] == true, "{reply}");
+    assert_eq!(
+        reply["data"]["casks"][0],
+        json!({"token":"selfupd","status":"current","version":"3.0"})
+    );
+    // A readable plist without a version also fails the app check.
+    let plist = app.join("Contents/Info.plist");
+    let contents = fs::read(&plist).unwrap();
+    fs::write(&plist, r#"<plist version="1.0"><dict/></plist>"#).unwrap();
+    let retry = fixture.run(&["tab", "--refresh", "--cask", "--json", "selfupd"]);
+    let report: Value = serde_json::from_slice(&retry.stdout).unwrap();
+    assert_eq!(report["casks"][0]["status"], "skipped");
+    fs::write(plist, contents).unwrap();
+
+    // A previous exchange may have published the receipt but left its
+    // bridge behind. A retry must not call that a clean installation.
+    std::os::unix::fs::symlink("2.0", root.join("2.0")).unwrap();
+    let retry = fixture.run(&["tab", "--refresh", "--cask", "--json", "selfupd"]);
+    let report: Value = serde_json::from_slice(&retry.stdout).unwrap();
+    assert_eq!(report["casks"][0]["status"], "skipped");
+    assert!(root.join("2.0").is_symlink());
+    assert_eq!(receipt.metadata().unwrap().ino(), id);
+    assert_eq!(fs::read(keg).unwrap(), original);
+    assert!(!fixture.root.join("cache/downloads").exists());
+}
+
+#[test]
+fn tab_refresh_respects_the_installed_language_and_requested_source() {
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let catalog = PAYLOAD.replace(
+        r#""names":["Selfupd"]"#,
+        r#""names":["Selfupd"],"language_variations":[{":languages":["de"],":value":"de",":overrides":{"version":"3.1"}}]"#,
+    );
+    let fixture = Fixture::with_payload(&catalog);
+    fixture.app_cask(
+        "selfupd",
+        "2.0",
+        json!([{"app":["Selfupd.app"]}]),
+        "Selfupd.app",
+        "3.1",
+    );
+    let root = fixture.prefix().join("Caskroom/selfupd");
+    std::os::unix::fs::symlink(
+        fixture.root.join("Applications/Selfupd.app"),
+        root.join("2.0/Selfupd.app"),
+    )
+    .unwrap();
+    let config = root.join(".metadata/config.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    saved["explicit"]["languages"] = json!(["de"]);
+    fs::write(config, saved.to_string()).unwrap();
+    let args = [
+        "tab",
+        "--refresh",
+        "--cask",
+        "--json",
+        "homebrew/cask/selfupd",
+    ];
+    // When a local definition was explicitly requested, never use the
+    // unrelated API entry just because the checkout is missing.
+    let local = fixture.run_env(&args, "HOMEBREW_NO_INSTALL_FROM_API", "1");
+    let response: Value = serde_json::from_slice(&local.stdout).unwrap();
+    assert_eq!(response["casks"][0]["status"], "skipped");
+    let output = fixture.run_env(&args, "HOMEBREW_CASK_OPTS", "--language=en");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["casks"][0]["after"], "3.1");
+    assert!(root.join("3.1/Selfupd.app").is_symlink());
+}
+
+#[test]
+fn tab_expectations_never_fall_back_to_the_writable_index() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let f = self_updated_app("3.1");
+    let tab = f
+        .prefix()
+        .join("Caskroom/selfupd/.metadata/INSTALL_RECEIPT.json");
+    let before = std::fs::read(&tab).unwrap();
+    let input = serde_json::json!({"token":"selfupd","from":"2.0","version":"3.0","build":"123",
+            "app":"Selfupd.app","team_id":"ABCD123456","bundle_id":"org.example.app"});
+    for plan in [
+        input.to_string(),
+        String::from("{}"),
+        String::from("private-invalid-text"),
+    ] {
+        let mut child = f
+            .command()
+            .args([
+                "tab",
+                "--refresh",
+                "--cask",
+                "--json",
+                "--expect-stdin",
+                "selfupd",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(plan.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        assert!(!stdout(&out).contains(&plan) && !stderr(&out).contains(&plan));
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["casks"][0]["status"], "error");
+    }
+    for names in [&["selfupd", "other"][..], &["acme/tools/selfupd"]] {
+        assert!(
+            !f.command()
+                .args(["tab", "--refresh", "--cask", "--expect-stdin"])
+                .args(names)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    assert_eq!(std::fs::read(tab).unwrap(), before);
+}
+
+#[test]
+fn tab_refresh_checks_all_arguments_before_writing() {
+    let fixture = self_updated_app("3.0");
+    let receipt = fixture
+        .prefix()
+        .join("Caskroom/selfupd/.metadata/INSTALL_RECEIPT.json");
+    let original = std::fs::read(&receipt).unwrap();
+    for suffix in [
+        &[][..],
+        &["selfupd", "--installed-on-request"],
+        &["selfupd", "--no-installed-on-request"],
+        &["selfupd", "--formula"],
+        &["selfupd", "--force"],
+        &["selfupd", "--dry-run"],
+        &["selfupd", "../escape"],
+        &["selfupd", "a/homebrew-/b"],
+        &["selfupd", "--", "-x"],
+        &["selfupd", "bad\nname"],
+        &["selfupd", "homebrew/cask/selfupd", "other/tools/selfupd"],
+    ] {
+        let output = fixture
+            .command()
+            .args(["tab", "--refresh", "--cask"])
+            .args(suffix)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{suffix:?}");
+    }
+    for args in [
+        &["tab", "--refresh", "selfupd"][..],
+        &["tab", "--installed-on-request", "--json", "selfupd"],
+    ] {
+        assert!(!fixture.run(args).status.success(), "{args:?}");
+    }
+    let help = fixture.run(&["tab", "--refresh", "--cask", "selfupd", "--help"]);
+    assert!(help.status.success() && stdout(&help).contains("--refresh"));
+    assert_eq!(std::fs::read(receipt).unwrap(), original);
+}
+
+#[test]
+fn tab_refresh_does_not_download_or_upgrade_in_a_mixed_batch() {
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let (url, requests) = serve(b"not an installer");
+    let fixture = Fixture::with_payload(&PAYLOAD.replace("https://b.example/B-3.0.zip", &url));
+    for (token, name, version) in [
+        ("behind", "Behind.app", "2.0"),
+        ("selfupd", "Selfupd.app", "3.0"),
+    ] {
+        fixture.app_cask(token, "2.0", json!([{"app":[name]}]), name, version);
+        std::os::unix::fs::symlink(
+            fixture.root.join("Applications").join(name),
+            fixture
+                .prefix()
+                .join("Caskroom")
+                .join(token)
+                .join("2.0")
+                .join(name),
+        )
+        .unwrap();
+    }
+    let old = fixture
+        .prefix()
+        .join("Caskroom/behind/.metadata/INSTALL_RECEIPT.json");
+    let saved = fs::read(&old).unwrap();
+    let output = fixture.run(&[
+        "tab",
+        "--cask",
+        "--refresh",
+        "--json",
+        "missing",
+        "behind",
+        "selfupd",
+    ]);
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = &report["casks"];
+    assert_eq!(
+        rows[0],
+        json!({"token":"missing","status":"error","reason":"not_found"})
+    );
+    assert_eq!(rows[1]["status"], "skipped");
+    assert_eq!(rows[2]["status"], "refreshed");
+    assert_eq!(fs::read(&old).unwrap(), saved);
+    fs::remove_dir_all(fixture.root.join("cache/api")).unwrap();
+    let output = fixture.run_env(
+        &["tab", "--refresh", "--cask", "behind", "--agent"],
+        "HOMEBREW_API_DOMAIN",
+        &url,
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success() && report["ok"] == false);
+    assert_eq!(report["data"]["casks"][0]["status"], "error");
+    assert_eq!(fs::read(old).unwrap(), saved);
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    assert!(!fixture.root.join("cache/downloads").exists());
+}
+
+#[test]
+fn self_update_refreshes_during_a_real_upgrade_or_install() {
     for args in [
         &["upgrade", "--cask"][..],
         &["upgrade", "--cask", "selfupd"],
@@ -1020,16 +1287,20 @@ fn self_update_skips_ambiguous_or_unowned_installations() {
         for args in [
             &["upgrade", "--cask"][..],
             &["upgrade", "--cask", "selfupd"],
+            &["tab", "--refresh", "--cask", "selfupd"],
         ] {
             let output = fixture.run(args);
             assert!(output.status.success(), "{case}: {}", stderr(&output));
-            // Only a named cask gets the warning, with the command that helps.
+            // Only an explicit upgrade suggests reinstalling the cask.
             assert_eq!(
                 stderr(&output).contains("fm reinstall --cask selfupd"),
-                args.contains(&"selfupd"),
+                args[0] == "upgrade" && args.contains(&"selfupd"),
                 "{case}: {}",
                 stderr(&output)
             );
+            if args[0] == "tab" {
+                assert!(stdout(&output).contains("Skipping"), "{case}");
+            }
             assert_eq!(
                 fs::read_to_string(&receipt).unwrap(),
                 tab.to_string(),
@@ -1069,7 +1340,8 @@ fn self_update_and_tab_share_the_cask_lock() {
     held.try_lock().unwrap();
     let upgrade = ["upgrade", "--cask"];
     let tab = ["tab", "--cask", "--installed-on-request", "selfupd"];
-    for args in [&upgrade[..], &tab] {
+    let refresh = ["tab", "--refresh", "--cask", "selfupd"];
+    for args in [&upgrade[..], &tab, &refresh] {
         let output = fixture.run(args);
         assert!(!output.status.success());
         assert!(
@@ -1082,6 +1354,7 @@ fn self_update_and_tab_share_the_cask_lock() {
     fs::remove_file(&lock).unwrap();
     symlink(&receipt, &lock).unwrap();
     assert!(!fixture.run(&upgrade).status.success());
+    assert!(!fixture.run(&refresh).status.success());
     assert_eq!(fs::read(&receipt).unwrap(), initial);
     fs::remove_file(&lock).unwrap();
     let output = fixture.run(&tab);
@@ -1129,10 +1402,64 @@ end
     let mut tab = read();
     tab["source"]["tap"] = json!("acme/tools");
     fs::write(&receipt, tab.to_string()).unwrap();
+    let before = fs::read(&receipt).unwrap();
+    let mismatch = fixture.run(&["tab", "--refresh", "--cask", "homebrew/cask/selfupd"]);
+    assert!(!mismatch.status.success());
+    assert_eq!(fs::read(&receipt).unwrap(), before);
+    // A missing local tap must not be cloned or fall back to the API cask.
+    let hidden = fixture.root.join("hidden");
+    let checkout = tap.parent().unwrap();
+    fs::rename(checkout, &hidden).unwrap();
+    let missing = fixture.run(&["tab", "--refresh", "--cask", "selfupd"]);
+    assert!(missing.status.success() && stdout(&missing).contains("Skipping"));
+    assert!(!checkout.exists());
+    assert_eq!(fs::read(&receipt).unwrap(), before);
+    fs::rename(&hidden, checkout).unwrap();
+    let trust_file = trust.join("trust.json");
+    fs::rename(&trust_file, &hidden).unwrap();
+    let untrusted = fixture.run(&["tab", "--refresh", "--cask", "--json", "selfupd"]);
+    let report: Value = serde_json::from_slice(&untrusted.stdout).unwrap();
+    assert_eq!(report["casks"][0]["reason"], "untrusted");
+    assert!(!untrusted.status.success(), "{}", stdout(&untrusted));
+    assert_eq!(fs::read(&receipt).unwrap(), before);
+    fs::rename(hidden, trust_file).unwrap();
     let output = fixture.run(&["upgrade", "--cask"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let source = &read()["source"];
     assert_eq!(source["version"], "3.1", "{}", stderr(&output));
+    assert_eq!(source["tap"], "acme/tools");
+    assert_eq!(source["path"], json!(file));
+
+    // An installed tap needs no API index. Use its new version, not the
+    // unrelated API cask with the same token.
+    fs::remove_dir_all(fixture.root.join("cache/api")).unwrap();
+    fs::write(
+        &file,
+        fs::read_to_string(&file).unwrap().replace("3.1", "3.2"),
+    )
+    .unwrap();
+    let plist = fixture
+        .root
+        .join("Applications/Selfupd.app/Contents/Info.plist");
+    fs::write(
+        &plist,
+        fs::read_to_string(&plist).unwrap().replace("3.1", "3.2"),
+    )
+    .unwrap();
+    let output = fixture.run(&[
+        "tab",
+        "--refresh",
+        "--cask",
+        "ACME/homebrew-tools/selfupd",
+        "--quiet",
+    ]);
+    assert!(
+        output.status.success() && output.stdout.is_empty(),
+        "{}",
+        stderr(&output)
+    );
+    let source = &read()["source"];
+    assert_eq!(source["version"], "3.2");
     assert_eq!(source["tap"], "acme/tools");
     assert_eq!(source["path"], json!(file));
 }

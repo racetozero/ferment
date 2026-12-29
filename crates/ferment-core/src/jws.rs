@@ -17,6 +17,14 @@ fn decode_url_base64(text: &str) -> Result<Vec<u8>> {
         .context("decode a base64url JWS field")
 }
 
+pub(crate) fn check_critical_header(protected: &str) -> Result<()> {
+    let header: serde_json::Value = serde_json::from_slice(&decode_url_base64(protected)?)?;
+    if header["crit"] != serde_json::json!(["b64"]) {
+        bail!("unexpected critical fields in the signed catalog");
+    }
+    Ok(())
+}
+
 fn public_key_der() -> Result<Vec<u8>> {
     let body: String = HOMEBREW_PUBLIC_KEY_PEM
         .lines()

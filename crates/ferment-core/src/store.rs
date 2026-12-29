@@ -96,6 +96,18 @@ pub fn needs_auto_update(config: &Config) -> bool {
         .is_ok_and(|age| age > Duration::from_secs(seconds))
 }
 
+/// Read a matching local index without downloading or rebuilding anything.
+pub fn cached_index(config: &Config) -> Option<Index> {
+    let tag = config.platform.bottle_tag();
+    let api = config.paths.api_cache();
+    let path = index::index_path(&api, &tag);
+    let current = fingerprint(&index::jws_path(&api, &tag))?;
+    if Index::source_fingerprint(&path)? != current {
+        return None;
+    }
+    Index::open(&path).ok()
+}
+
 /// Open the index, rebuilding it from the signed file when `brew update`
 /// replaced that file, or downloading it when nothing is cached yet.
 pub fn open_index(config: &Config) -> Result<Index> {

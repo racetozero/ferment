@@ -245,12 +245,11 @@ pub fn build_receipt(input: &ReceiptInput<'_>) -> Value {
 
 /// The pin link `var/homebrew/pinned_casks/<token>`, when present.
 pub fn is_pinned(paths: &Paths, token: &str) -> bool {
-    paths
-        .prefix
-        .join("var/homebrew/pinned_casks")
-        .join(token)
-        .symlink_metadata()
-        .is_ok()
+    pin_path(paths, token).symlink_metadata().is_ok()
+}
+
+pub(super) fn pin_path(paths: &Paths, token: &str) -> PathBuf {
+    paths.prefix.join("var/homebrew/pinned_casks").join(token)
 }
 
 /// Remove one version's staged files and metadata (brew's

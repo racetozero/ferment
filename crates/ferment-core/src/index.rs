@@ -620,6 +620,25 @@ struct CaskLite<'a> {
 
 /// Verify the JWS envelope's Homebrew signature and return the payload.
 pub fn verify_jws(envelope_bytes: &[u8]) -> Result<String> {
+    signed_payload(envelope_bytes, false)
+}
+
+// Receipt maintenance can check a single signed record without trusting or
+// rebuilding a writable index. Use the record under its exact token.
+pub(crate) fn verified_cask(bytes: &[u8], tag: &str, token: &str) -> Result<CaskRecord> {
+    let payload = signed_payload(bytes, true)?;
+    let parsed: Payload<'_> = serde_json::from_str(&payload)?;
+    if parsed.metadata.is_none_or(|meta| meta.bottle_tag != tag) {
+        bail!("the package catalog is for a different platform");
+    }
+    let raw = parsed
+        .casks
+        .get(token)
+        .context("cask missing from signed catalog")?;
+    Ok(serde_json::from_str(raw.get())?)
+}
+
+fn signed_payload(envelope_bytes: &[u8], strict: bool) -> Result<String> {
     let envelope: Envelope<'_> = serde_json::from_slice(envelope_bytes)
         .context("parse the signed Homebrew API file (expected a JWS JSON envelope)")?;
     let signature = envelope
@@ -628,8 +647,11 @@ pub fn verify_jws(envelope_bytes: &[u8]) -> Result<String> {
         .find(|signature| {
             signature.header.as_ref().and_then(|header| header.kid.as_deref()) == Some("homebrew-1")
         })
-        .or_else(|| envelope.signatures.first())
+        .or_else(|| if strict { None } else { envelope.signatures.first() })
         .context("the Homebrew API file has no signature. Run `fm update` again; set HOMEBREW_API_DOMAIN only to a mirror that serves signed files")?;
+    if strict {
+        crate::jws::check_critical_header(&signature.protected)?;
+    }
     crate::jws::verify_ps512(
         &signature.protected,
         &signature.signature,

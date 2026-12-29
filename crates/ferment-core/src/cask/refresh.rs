@@ -7,11 +7,15 @@ use super::{CaskOptions, state};
 use crate::config::Config;
 use crate::index::Index;
 use crate::outdated::{self, AppStatus};
+use crate::tap::{self, TapName};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+
+mod verified;
+pub use verified::verified;
 
 fn symlinked(a: &Artifact) -> bool {
     matches!(
@@ -323,6 +327,7 @@ fn publish(
     item: &OutdatedCask,
     installed: &Installed,
     links: &[Link],
+    verify: impl FnOnce() -> Result<()>,
     mut swap: impl FnMut(&Path, &Path) -> Result<()>,
 ) -> Result<()> {
     let old = root.join(&item.installed);
@@ -385,6 +390,17 @@ fn publish(
                 link.target.display()
             );
         }
+        // Keep the old state until the caller has rechecked the app.
+        verify()?;
+        ensure!(
+            Installed::read(&ready, &item.token, &item.installed).as_ref() == Some(installed),
+            "backup metadata changed during verification"
+        );
+        ensure!(
+            Installed::read(&root.join(".metadata"), &item.token, &item.current).as_ref()
+                == Some(&prepared),
+            "published metadata changed during refresh"
+        );
         Ok(())
     })();
     let cleanup = (|| -> Result<()> {
@@ -425,108 +441,228 @@ fn publish(
     result
 }
 
-fn definition(
+/// `Current` compares receipt and catalog versions only. An ambiguous
+/// installation is never evidence that an app is current.
+pub enum Outcome {
+    Refreshed { before: String, after: String },
+    Current(String),
+    Skipped(&'static str),
+}
+
+enum Request<'a> {
+    Planned(&'a OutdatedCask),
+    Named(Option<&'a TapName>),
+}
+
+/// Explicit receipt maintenance has no install plan to fall back to.
+/// An installed tap can be used even when the API index is unavailable.
+pub fn named(
     config: &Config,
-    index: &Index,
-    item: &OutdatedCask,
-    origin: &str,
-    options: &CaskOptions,
-) -> Result<Option<(Prepared, Meta)>> {
-    use crate::tap;
-    let token = &item.token;
-    let Some(origin) = tap::TapName::parse(origin) else {
-        return Ok(None);
-    };
-    let mut meta = Meta::from_index(config, index);
-    let bytes = if let Some((tap, name)) = tap::split_full_name(&item.install_name) {
-        if name != *token || tap != origin {
+    index: Option<&Index>,
+    token: &str,
+    tap: Option<&TapName>,
+) -> Result<Outcome> {
+    refresh(config, index, token, Request::Named(tap))
+}
+
+/// An upgrade must still match the original plan under the same cask lock.
+pub fn self_update(config: &Config, index: &Index, item: &OutdatedCask) -> Result<bool> {
+    Ok(matches!(
+        refresh(config, Some(index), &item.token, Request::Planned(item))?,
+        Outcome::Refreshed { .. }
+    ))
+}
+
+fn valid_version(value: &str) -> bool {
+    crate::cellar::check_package_name(value).is_ok()
+        && value != "latest"
+        && !value.ends_with(".upgrading")
+}
+
+// A second stage or an unfinished bridge can be left by an interrupted
+// exchange, even when the receipt already matches the index.
+fn sole_stage(root: &Path) -> Result<Option<String>> {
+    let mut version = None;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if entry.file_name() == ".metadata" || kind.is_file() {
+            continue;
+        }
+        if !kind.is_dir() || version.is_some() {
             return Ok(None);
         }
-        let Some(path) = tap::find_cask_file(&config.paths, &tap, token) else {
+        let Some(name) = entry
+            .file_name()
+            .into_string()
+            .ok()
+            .filter(|v| valid_version(v))
+        else {
             return Ok(None);
         };
-        meta.source_path = path;
-        meta.tap_git_head = tap::git_head(&tap.path(&config.paths));
-        tap::load_cask_json(config, &item.install_name, true)?.1
-    } else {
-        if item.install_name != *token || origin.full() != "homebrew/cask" {
-            return Ok(None);
+        version = Some(name);
+    }
+    Ok(version)
+}
+
+struct Definition {
+    prepared: Prepared,
+    source_path: PathBuf,
+    tap_git_head: Option<String>,
+}
+
+// Resolve the exact installed source. Do not follow renames or substitute a
+// same-named API entry for a missing checkout.
+fn definition(
+    config: &Config,
+    index: Option<&Index>,
+    token: &str,
+    tab: &Value,
+    request: &Request<'_>,
+    options: &CaskOptions,
+) -> Result<Option<Definition>> {
+    let Some(origin) = tab
+        .pointer("/source/tap")
+        .and_then(Value::as_str)
+        .and_then(TapName::parse)
+        .filter(|t| !t.repo.is_empty())
+    else {
+        return Ok(None);
+    };
+    let from_api = match request {
+        Request::Planned(item) if item.install_name == token => {
+            if origin.full() != "homebrew/cask" {
+                return Ok(None);
+            }
+            true
         }
+        Request::Planned(item) => {
+            if !matches!(tap::split_full_name(&item.install_name), Some((tap, name)) if tap == origin && name == token)
+            {
+                return Ok(None);
+            }
+            false
+        }
+        Request::Named(tap) => {
+            if tap.is_some_and(|t| t != &origin) {
+                bail!("Cask {token} is installed from a different tap");
+            }
+            origin.full() == "homebrew/cask"
+                && (tap.is_none() || std::env::var_os("HOMEBREW_NO_INSTALL_FROM_API").is_none())
+        }
+    };
+
+    let paths = &config.paths;
+    let (bytes, source_path, tap_git_head) = if from_api {
+        let index = index.context("No matching cached package index. Run `fm update` first")?;
         let Some(id) = index.cask_id(token) else {
             return Ok(None);
         };
-        index.cask_json(id)?
+        let meta = Meta::from_index(config, index);
+        (index.cask_json(id)?, meta.source_path, meta.tap_git_head)
+    } else {
+        let Some(path) = tap::find_cask_file(paths, &origin, token) else {
+            return Ok(None);
+        };
+        (
+            tap::local_cask_json(config, &origin, token, &path)?,
+            path,
+            tap::git_head(&origin.path(paths)),
+        )
     };
+
     let prepared = Prepared::new(config, token, &bytes, options)?;
-    if prepared.version() != item.current
-        || prepared.record.is_disabled()
+    let tap_name = prepared
+        .record
+        .tap_string
+        .as_deref()
+        .unwrap_or("homebrew/cask");
+    if prepared.record.is_disabled()
         || prepared.record.auto_updates != Some(true)
-        || tap::TapName::parse(
-            prepared
-                .record
-                .tap_string
-                .as_deref()
-                .unwrap_or("homebrew/cask"),
-        ) != Some(origin)
+        || TapName::parse(tap_name) != Some(origin)
+        || !valid_version(prepared.version())
     {
         return Ok(None);
     }
-    Ok(Some((prepared, meta)))
+    Ok(Some(Definition {
+        prepared,
+        source_path,
+        tap_git_head,
+    }))
 }
 
-/// True only when a fresh check under the cask lock confirms a safe
-/// self-update. Skipping must never fall through to a normal upgrade.
-pub fn self_update(config: &Config, index: &Index, item: &OutdatedCask) -> Result<bool> {
+fn refresh(
+    config: &Config,
+    index: Option<&Index>,
+    token: &str,
+    request: Request<'_>,
+) -> Result<Outcome> {
+    use Outcome::Skipped;
+    use std::os::unix::fs::MetadataExt as _;
+
     let paths = &config.paths;
-    let token = &item.token;
-    let old = &item.installed;
-    let new = &item.current;
     crate::cellar::check_package_name(token)?;
-    if old == new
-        || [old, new].iter().any(|s| {
-            crate::cellar::check_package_name(s).is_err()
-                || s.as_str() == "latest"
-                || s.ends_with(".upgrading")
-        })
-    {
-        return Ok(false);
-    }
     super::guard(&paths.caskroom)?;
-    let _lock = crate::install::package_lock(config, token, "cask")?
-        .context("cannot open the cask lock")?;
     let root = paths.caskroom.join(token);
     let metadata = root.join(".metadata");
-    let staged = root.join(old);
-    let next = root.join(new);
-    if state::is_pinned(paths, token) || !directory(&root) || !directory(&staged) || !absent(&next)
+    if absent(&root) && matches!(request, Request::Named(_)) {
+        bail!("Cask {token} is not installed");
+    }
+    let lock = crate::install::package_lock(config, token, "cask")?
+        .context("cannot open the cask lock")?;
+    let held = lock.metadata()?;
+    let lock_path = paths.locks().join(format!("{token}.cask.lock"));
+    if !directory(&root) || !directory(&metadata) {
+        return Ok(Skipped("unrecognized installation"));
+    }
+    let pin = state::pin_path(paths, token);
+    if !absent(&pin) {
+        return Ok(Skipped("pinned or unreadable pin"));
+    }
+    let Some(old) = sole_stage(&root)? else {
+        return Ok(Skipped("ambiguous staged version"));
+    };
+    if let Request::Planned(item) = request
+        && item.installed != old
     {
-        return Ok(false);
+        return Ok(Skipped("version changed"));
     }
-    // An extra directory or link may be an interrupted upgrade or refresh.
-    for entry in fs::read_dir(&root)? {
-        let entry = entry?;
-        if entry.file_name() != ".metadata"
-            && entry.file_name() != std::ffi::OsStr::new(old)
-            && !entry.file_type()?.is_file()
-        {
-            return Ok(false);
-        }
-    }
-    let Some(installed) = Installed::read(&metadata, token, old) else {
-        return Ok(false);
+    let Some(installed) = Installed::read(&metadata, token, &old) else {
+        return Ok(Skipped("unrecognized metadata"));
     };
     let tab = &installed.receipt;
-    let Some(origin) = tab.pointer("/source/tap").and_then(Value::as_str) else {
-        return Ok(false);
-    };
-    if tab.pointer("/source/version").and_then(Value::as_str) != Some(old) {
-        return Ok(false);
+    if tab.pointer("/source/version").and_then(Value::as_str) != Some(old.as_str()) {
+        return Ok(Skipped("inconsistent receipt version"));
     }
-    // Use the installed settings, not a new --appdir or HOMEBREW_CASK_OPTS.
+    // Use saved settings, including language, instead of new install options.
     let options = CaskOptions::default();
-    let Some((prepared, meta)) = definition(config, index, item, origin, &options)? else {
-        return Ok(false);
+    let Some(Definition {
+        prepared,
+        source_path,
+        tap_git_head,
+    }) = definition(config, index, token, tab, &request, &options)?
+    else {
+        return Ok(Skipped("no matching local self-updating cask"));
     };
+    let new = prepared.version().to_owned();
+    if let Request::Planned(item) = request
+        && item.current != new
+    {
+        return Ok(Skipped("version changed"));
+    }
+    let next = root.join(&new);
+    if old != new && !absent(&next) {
+        return Ok(Skipped("target version already exists"));
+    }
+    let item = OutdatedCask {
+        token: token.to_owned(),
+        install_name: token.to_owned(),
+        installed: old,
+        current: new,
+    };
+    let old = &item.installed;
+    let new = &item.current;
+    let staged = root.join(old);
     let env = Env {
         paths,
         token,
@@ -541,39 +677,48 @@ pub fn self_update(config: &Config, index: &Index, item: &OutdatedCask) -> Resul
         upgrading: false,
     };
     if !matches_install(&installed.caskfile, tab, &prepared, &env)? {
-        return Ok(false);
+        return Ok(Skipped("install actions differ"));
     }
     let Some(app) = prepared.artifacts.iter().find(|a| a.key == "app") else {
-        return Ok(false);
+        return Ok(Skipped("no app artifact"));
     };
-    let source = super::inside(&env.staged, app.source()?)?;
+    let source_link = super::inside(&env.staged, app.source()?)?;
     let target = env.moved_target(app)?;
     let settings = installed
         .config
         .as_ref()
         .map(super::CaskConfig::from_json)
         .unwrap_or_default();
-    if !source.is_symlink()
+    if !source_link.is_symlink()
         || !directory(&target)
-        || source
+        || source_link
             .canonicalize()
             .ok()
             .is_none_or(|resolved| target.canonicalize().ok() != Some(resolved))
         || outdated::single_app(&prepared.artifacts, &settings.dir("appdir")).as_ref()
             != Some(&target)
     {
-        return Ok(false);
+        return Ok(Skipped("unverified app link"));
     }
     let Some(links) = links(&env, &prepared, &next)? else {
-        return Ok(false);
+        return Ok(Skipped("unverified linked artifact"));
     };
-    let Some(versions) = outdated::bundle_versions(&target) else {
-        return Ok(false);
+    // An independent updater does not take the cask lock. Check the app and
+    // its staged link again before committing and while rollback is possible.
+    let target_id = identity(&target)?;
+    let link_id = identity(&source_link)?;
+    let Some(versions) = outdated::bundle_versions(&target)
+        .filter(|(short, build)| short.is_some() || build.is_some())
+    else {
+        return Ok(Skipped("no app version"));
     };
+    if old == new {
+        return Ok(Outcome::Current(item.installed));
+    }
     if outdated::bundle_status(old, new, &versions, &outdated::recorded_versions(tab))
         != AppStatus::SelfUpdated
     {
-        return Ok(false);
+        return Ok(Skipped("no confirmed self-update"));
     }
 
     let mut updated = tab.clone();
@@ -583,29 +728,56 @@ pub fn self_update(config: &Config, index: &Index, item: &OutdatedCask) -> Resul
     source.remove("bundle_short_version");
     source.remove("bundle_version");
     source.insert("version".into(), json!(new));
-    source.insert("path".into(), json!(meta.source_path));
-    source.insert("tap_git_head".into(), json!(meta.tap_git_head));
+    source.insert("path".into(), json!(source_path));
+    source.insert("tap_git_head".into(), json!(tap_git_head));
     updated["uninstall_artifacts"] = json!(state::uninstall_artifacts(&prepared.artifacts));
     updated["uninstall_flight_blocks"] = false.into();
 
     let _deferred = crate::interrupt::defer();
     let scratch = tempfile::Builder::new()
         .prefix(".refresh-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .tempdir_in(&paths.caskroom)?;
     installed.prepare(
         &metadata,
         &scratch.path().join("ready"),
-        item,
+        &item,
         &updated,
         &prepared.installed_json(&env)?,
     )?;
-    if state::is_pinned(paths, token)
-        || Installed::read(&metadata, token, old).as_ref() != Some(&installed)
+    let unchanged = |link: &Path| -> Result<bool> {
+        Ok(absent(&pin)
+            && identity(&lock_path)? == (held.dev(), held.ino())
+            && identity(link)? == link_id
+            && identity(&target)? == target_id
+            && link.canonicalize()? == target.canonicalize()?
+            && outdated::bundle_versions(&target).as_ref() == Some(&versions))
+    };
+    if Installed::read(&metadata, token, old).as_ref() != Some(&installed)
+        || !unchanged(&source_link)?
     {
-        return Ok(false);
+        return Ok(Skipped("installation changed during refresh"));
     }
-    publish(scratch, &root, item, &installed, &links, exchange)?;
-    Ok(true)
+    let published = super::inside(&next, app.source()?)?;
+    publish(
+        scratch,
+        &root,
+        &item,
+        &installed,
+        &links,
+        || {
+            ensure!(
+                unchanged(&published)?,
+                "installation changed during refresh"
+            );
+            Ok(())
+        },
+        exchange,
+    )?;
+    Ok(Outcome::Refreshed {
+        before: item.installed,
+        after: item.current,
+    })
 }
 
 #[cfg(test)]
@@ -613,10 +785,19 @@ mod tests {
     use super::*;
 
     // Fail each exchange in turn (two links, the metadata and the stage).
+    // Zero injects a final verification failure after all four exchanges.
     // Reads at every boundary must still see a usable installation.
     #[test]
     fn failed_exchanges_restore_the_original_receipt_and_links() {
-        for (fail_at, concurrent) in [(1, false), (2, false), (3, false), (4, false), (4, true)] {
+        for (fail_at, concurrent) in [
+            (1, false),
+            (2, false),
+            (3, false),
+            (4, false),
+            (4, true),
+            (0, false),
+            (0, true),
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("demo");
             let metadata = root.join(".metadata");
@@ -657,21 +838,37 @@ mod tests {
             });
             let backup = scratch.path().join("ready/keep");
             let mut calls = 0;
-            let result = publish(scratch, &root, &item, &installed, &links, |a, b| {
-                calls += 1;
-                for link in &links {
-                    assert!(link.target.is_file());
-                }
-                let version = state::read_json(&receipt).unwrap()["v"].to_string();
-                assert!(root.join(version).join("a").is_file());
-                if calls == fail_at {
+            let result = publish(
+                scratch,
+                &root,
+                &item,
+                &installed,
+                &links,
+                || {
+                    assert_eq!(fail_at, 0);
+                    assert_eq!(state::read_json(&receipt).unwrap()["v"], 2);
                     if concurrent {
-                        fs::write(metadata.join("keep"), "other writer").unwrap();
+                        fs::write(metadata.join("keep"), "other writer")?;
+                        return Ok(());
                     }
-                    bail!("injected failure")
-                }
-                exchange(a, b)
-            });
+                    bail!("injected failure after publication")
+                },
+                |a, b| {
+                    calls += 1;
+                    for link in &links {
+                        assert!(link.target.is_file());
+                    }
+                    let version = state::read_json(&receipt).unwrap()["v"].to_string();
+                    assert!(root.join(version).join("a").is_file());
+                    if calls == fail_at {
+                        if concurrent {
+                            fs::write(metadata.join("keep"), "other writer").unwrap();
+                        }
+                        bail!("injected failure")
+                    }
+                    exchange(a, b)
+                },
+            );
             let error = result.unwrap_err().to_string();
             if concurrent {
                 assert_eq!(fs::read_to_string(&backup).unwrap(), "other writer");
@@ -679,7 +876,7 @@ mod tests {
             } else {
                 assert!(error.contains("injected failure"));
             }
-            assert_eq!(calls, 2 * fail_at - 1);
+            assert_eq!(calls, if fail_at == 0 { 8 } else { 2 * fail_at - 1 });
             assert_eq!(fs::read_to_string(receipt).unwrap(), r#"{"v":1}"#);
             assert!(stage.is_dir() && !stage.is_symlink());
             assert!(absent(&root.join("2")));

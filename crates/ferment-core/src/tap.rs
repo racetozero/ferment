@@ -2084,16 +2084,27 @@ pub fn load_cask_json(config: &Config, full_name: &str, quiet: bool) -> Result<(
             tap_name.full()
         )
     })?;
-    crate::trust::require(&config.paths, crate::trust::Kind::Cask, &tap_name, &token)?;
+    local_cask_json(config, &tap_name, &token, &file).map(|json| (token, json))
+}
+
+/// Read a cask from a local checkout without tapping or updating it.
+pub(crate) fn local_cask_json(
+    config: &Config,
+    tap_name: &TapName,
+    token: &str,
+    file: &Path,
+) -> Result<Vec<u8>> {
+    let full_name = format!("{}/{token}", tap_name.full());
+    crate::trust::require(&config.paths, crate::trust::Kind::Cask, tap_name, token)?;
     let source =
-        std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+        std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
     let not_yet = |reason: String| {
         anyhow::Error::new(NotYetSupported {
-            full_name: format!("{}/{token}", tap_name.full()),
+            full_name: full_name.clone(),
             reason,
         })
     };
-    let def = ferment_rb::load_cask(&source, &token, &host(config)).map_err(|error| {
+    let def = ferment_rb::load_cask(&source, token, &host(config)).map_err(|error| {
         if matches!(
             error.kind,
             ferment_rb::ErrorKind::Unsupported | ferment_rb::ErrorKind::Syntax
@@ -2109,7 +2120,7 @@ pub fn load_cask_json(config: &Config, full_name: &str, quiet: bool) -> Result<(
             .entry("tap_string")
             .or_insert_with(|| Value::String(tap_name.full()));
     }
-    Ok((token, serde_json::to_vec(&record)?))
+    Ok(serde_json::to_vec(&record)?)
 }
 
 /// The Ruby file of the tap cask `user/repo/token` (for its flight blocks).
