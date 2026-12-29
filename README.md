@@ -148,6 +148,17 @@ The install actions must still match. New uninstall and zap instructions
 are saved for later. Pinned casks, ambiguous installs, read-only commands
 and dry runs leave the receipt alone.
 
+Use `fm tab --refresh --cask example` to refresh just the named receipts.
+This works even when `fm outdated` omits the app. It uses the cached index
+or an existing local tap and never installs or downloads a package. Run
+`fm update` separately if the index is missing or stale.
+
+Add `--json` for a `casks` array in request order. Each token appears once.
+A `refreshed` result includes `before` and `after`. A `current` result means
+the receipt's `version` matches the local catalog. A `skipped` or `error`
+result includes a `reason`. Errors cause a nonzero exit after the remaining
+casks have been checked. Successful changes are kept.
+
 ### Third-party taps
 
 ferment reads tap formulae and casks with its own Ruby interpreter. It never

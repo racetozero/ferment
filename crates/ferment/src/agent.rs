@@ -29,7 +29,7 @@ pub enum Code {
 }
 
 impl Code {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Code::Internal => "internal",
             Code::Permission => "permission",

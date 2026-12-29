@@ -10,12 +10,21 @@ use std::time::{Duration, SystemTime};
 
 /// `fm tab --installed-on-request | --no-installed-on-request <name>...`:
 /// mark installed formulae (or casks) so `autoremove` keeps or may remove them.
+/// `fm tab --refresh --cask` updates receipts independently of request flags.
 pub fn tab(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
     let on = args.flag(&["--installed-on-request"]);
     let off = args.flag(&["--no-installed-on-request"]);
     let formula_only = args.flag(&["--formula", "--formulae"]);
     let cask_only = args.flag(&["--cask", "--casks"]);
+    let refresh = args.flag(&["--refresh"]);
+    let json = refresh && (args.flag(&["--json"]) || args.agent);
     let names = args.named()?;
+    if refresh {
+        if on || off || formula_only || !cask_only || names.is_empty() {
+            bail!("Invalid usage: fm tab --refresh --cask [--json] <cask> [...]");
+        }
+        return refresh_receipts(ctx, names, json);
+    }
     if formula_only && cask_only {
         bail!(
             "Invalid usage: Options --formula and --cask are mutually exclusive.\nUse one of them, or neither to match both kinds"
@@ -117,6 +126,83 @@ pub fn tab(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         ui::ohai(&format!("{name} is now marked as {status}."));
     }
     Ok(0)
+}
+
+/// Resolve only the names supplied by the caller. Reject conflicting origins
+/// before doing any work, including when a bare name precedes both of them.
+fn refresh_receipts(ctx: &Ctx, names: Vec<String>, json: bool) -> Result<u8> {
+    use ferment_core::cask::refresh::{self, Outcome};
+    use ferment_core::tap::{self, TapName};
+    use serde_json::json;
+
+    let mut requests: Vec<(String, Option<TapName>)> = Vec::new();
+    for name in names {
+        let (token, tap) = if name.contains('/') {
+            let (tap, token) = tap::split_full_name(&name)
+                .filter(|(tap, _)| !tap.repo.is_empty())
+                .with_context(|| format!("Invalid usage: invalid cask name: {name:?}"))?;
+            (token, Some(tap))
+        } else {
+            (name.to_ascii_lowercase(), None)
+        };
+        if !token.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            || !token
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._@+-".contains(&c))
+        {
+            bail!("Invalid usage: invalid cask name: {name:?}");
+        }
+        if let Some((_, prior)) = requests.iter_mut().find(|(t, _)| *t == token) {
+            if prior.is_some() && tap.is_some() && *prior != tap {
+                bail!("Invalid usage: conflicting taps for {token}");
+            }
+            if prior.is_none() {
+                *prior = tap;
+            }
+        } else {
+            requests.push((token, tap));
+        }
+    }
+
+    let index = ferment_core::store::cached_index(&ctx.config);
+    let mut rows = Vec::new();
+    let mut code = 0;
+    for (token, tap) in requests {
+        let result = refresh::named(&ctx.config, index.as_ref(), &token, tap.as_ref());
+        let (message, row) = match result {
+            Ok(Outcome::Refreshed { before, after }) => (
+                format!("Refreshed {token} receipt ({before} -> {after})"),
+                json!({"token":token, "status":"refreshed", "before":before, "after":after}),
+            ),
+            Ok(Outcome::Current(version)) => (
+                format!("{token} receipt is current ({version})"),
+                json!({"token":token, "status":"current", "version":version}),
+            ),
+            Ok(Outcome::Skipped(reason)) => (
+                format!("Skipping {token}: {reason}"),
+                json!({"token":token, "status":"skipped", "reason":reason}),
+            ),
+            Err(error) => {
+                code = 1;
+                ui::error(&format!("Could not refresh {token}: {error:#}"));
+                if json {
+                    rows.push(
+                        json!({"token":token,"status":"error","reason":crate::agent::classify(&error).name()}),
+                    );
+                }
+                continue;
+            }
+        };
+        if json {
+            rows.push(row);
+        } else if !ctx.quiet {
+            ui::ohai(&message);
+        }
+    }
+    if json {
+        ui::say(format_args!("{}", json!({"casks": rows})));
+    }
+    Ok(code)
 }
 
 /// `fm which-formula [--explain] <command>...`: the formulae that provide a
