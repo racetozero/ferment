@@ -486,7 +486,7 @@ impl Plan {
         let config = ctx.config.clone();
         let paths = config.paths.clone();
         if !cask_options.dry_run {
-            code |= refresh(ctx, &self_updates)?;
+            code |= refresh(ctx, &self_updates, true)?;
         }
         if planned.is_empty() {
             return Ok(code);
@@ -814,7 +814,9 @@ pub fn uninstall(
 
 /// Keep receipt-only changes separate from actual upgrades. A changed app
 /// or caskfile at execution time must never turn a refresh into an install.
-pub fn refresh(ctx: &mut Ctx, updates: &[OutdatedCask]) -> Result<u8> {
+/// Some casks can never be matched, so only a user who `named` the casks
+/// hears about a skipped one; a plain `fm upgrade` would repeat it each time.
+pub fn refresh(ctx: &mut Ctx, updates: &[OutdatedCask], named: bool) -> Result<u8> {
     let config = ctx.config.clone();
     let mut code = 0;
     for item in updates {
@@ -824,8 +826,9 @@ pub fn refresh(ctx: &mut Ctx, updates: &[OutdatedCask]) -> Result<u8> {
                 "Refreshed {token} receipt ({} -> {})",
                 item.installed, item.current
             )),
-            Ok(false) if !ctx.quiet => ui::warn(&format!(
-                "Skipping {token} receipt refresh: the installed definition could not be matched"
+            Ok(false) if named && !ctx.quiet => ui::warn(&format!(
+                "Skipping {token} receipt refresh: the installed definition could not be matched. To install {} anyway, run `fm reinstall --cask {}`",
+                item.current, item.install_name
             )),
             Ok(_) => {}
             Err(error) => {

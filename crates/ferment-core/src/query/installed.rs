@@ -86,6 +86,14 @@ impl Rack {
             .is_some_and(|receipt| receipt.installed_on_request == Some(true))
     }
 
+    /// Whether any keg was built here instead of poured from a bottle.
+    pub fn built_from_source(&self) -> bool {
+        self.kegs.iter().any(|keg| {
+            keg.receipt()
+                .is_some_and(|receipt| receipt.poured_from_bottle != Some(true))
+        })
+    }
+
     pub fn is_linked(&self, keg: &Keg) -> bool {
         self.linked.as_deref() == Some(keg.version.as_str())
     }

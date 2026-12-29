@@ -1023,6 +1023,13 @@ fn self_update_skips_ambiguous_or_unowned_installations() {
         ] {
             let output = fixture.run(args);
             assert!(output.status.success(), "{case}: {}", stderr(&output));
+            // Only a named cask gets the warning, with the command that helps.
+            assert_eq!(
+                stderr(&output).contains("fm reinstall --cask selfupd"),
+                args.contains(&"selfupd"),
+                "{case}: {}",
+                stderr(&output)
+            );
             assert_eq!(
                 fs::read_to_string(&receipt).unwrap(),
                 tab.to_string(),
@@ -1276,6 +1283,55 @@ end
     let text = terminal_info(&fixture, "acme/tools/widget", true);
     assert!(text.contains("Required: libbar ✔"), "{text}");
     assert!(!fixture.root.join("cache/api").exists());
+}
+
+#[test]
+fn info_shows_build_dependencies_of_a_tap_formula_only_for_a_source_build() {
+    let fixture = Fixture::new();
+    let dir = fixture
+        .prefix()
+        .join("Library/Taps/acme/homebrew-tools/Formula");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("widget.rb"),
+        r#"class Widget < Formula
+  url "https://widget.example/widget-1.0.tar.gz"
+  sha256 "aa"
+  depends_on "buildtool" => :build
+  depends_on "libbar"
+end
+"#,
+    )
+    .unwrap();
+    let trust = fixture.root.join("home/.homebrew");
+    std::fs::create_dir_all(&trust).unwrap();
+    std::fs::write(
+        trust.join("trust.json"),
+        r#"{"trustedformulae":["acme/tools/widget"]}"#,
+    )
+    .unwrap();
+    let info = || terminal_info(&fixture, "acme/tools/widget", true);
+    let text = info();
+    assert!(text.contains("Build: buildtool"), "{text}");
+    assert!(!text.contains("buildtool ✘"), "{text}");
+
+    fixture.keg("libbar", "2.0", true, false, &[]);
+    fixture.keg("widget", "1.0", true, true, &["libbar"]);
+    set_tap(&fixture, "widget", "1.0", "acme/tools");
+    let text = info();
+    assert!(!text.contains("Build:"), "{text}");
+    assert!(text.contains("Required: libbar ✔"), "{text}");
+
+    let receipt = fixture
+        .prefix()
+        .join("Cellar/widget/1.0/INSTALL_RECEIPT.json");
+    let built = std::fs::read_to_string(&receipt).unwrap().replace(
+        "\"poured_from_bottle\":true",
+        "\"poured_from_bottle\":false",
+    );
+    std::fs::write(&receipt, built).unwrap();
+    let text = info();
+    assert!(text.contains("Build: buildtool ✘"), "{text}");
 }
 
 #[test]
