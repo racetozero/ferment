@@ -497,7 +497,10 @@ pub fn man(_: &mut Ctx, args: &mut Args) -> Result<u8> {
     for name in super::command_names() {
         page.push_str(&format!(".TP\n.B {}\n", name.replace('-', "\\-")));
     }
-    page.push_str(".SH SEE ALSO\nhttps://docs.brew.sh\n");
+    page.push_str(&format!(
+        ".SH SEE ALSO\n{}\n.br\nhttps://docs.brew.sh\n",
+        super::DOCS_URL
+    ));
     match named.first() {
         None => print!("{page}"),
         Some(dir) => {
