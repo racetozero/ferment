@@ -472,6 +472,7 @@ pub fn upgrade(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
     let names = args.named()?;
     ferment_core::store::auto_update(&ctx.config);
     ctx.reload_index();
+    let mut self_updates = Vec::new();
     let (formulae, casks) = if names.is_empty() {
         let config = ctx.config.clone();
         let index = ctx.index()?;
@@ -499,7 +500,13 @@ pub fn upgrade(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         let casks = if formula_only {
             Vec::new()
         } else {
-            super::cask::outdated_tokens(ctx, greedy, greedy_latest, greedy_auto)?
+            super::cask::outdated_tokens(
+                ctx,
+                greedy,
+                greedy_latest,
+                greedy_auto,
+                (!options.dry_run).then_some(&mut self_updates),
+            )?
         };
         (formulae, casks)
     } else {
@@ -515,6 +522,7 @@ pub fn upgrade(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         &options,
         cask_flags,
     )?;
+    code |= super::cask::refresh(ctx, &self_updates)?;
     // brew upgrades itself in `brew update`; ferment's `fm update` only
     // refreshes package data, so a full `fm upgrade` also upgrades ferment.
     if names.is_empty() && !cask_only {

@@ -846,23 +846,40 @@ pub fn process_alive(text: &str) -> bool {
 pub fn package_lock(config: &Config, name: &str, kind: &str) -> Result<Option<std::fs::File>> {
     let lock_dir = config.paths.locks();
     let _ = std::fs::create_dir_all(&lock_dir);
-    let Ok(file) = std::fs::File::create(lock_dir.join(format!("{name}.{kind}.lock"))) else {
-        return Ok(None);
-    };
-    // A child process that another thread is starting holds a copy of the
-    // lock until its exec, so a held lock gets a moment before it counts.
-    let mut tries = 0;
-    while file.try_lock().is_err() {
-        tries += 1;
-        if tries < 20 {
+    // Don't truncate any existing lock or follow a link while opening it.
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let path = lock_dir.join(format!("{name}.{kind}.lock"));
+    for attempt in 0..20 {
+        // A forked child can hold the lock briefly until it execs.
+        if attempt != 0 {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            continue;
         }
-        bail!(
-            "another brew or fm process is installing {name} right now. Wait for it to finish, then try again"
-        );
+        let Ok(file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        else {
+            return Ok(None);
+        };
+        let held = file.metadata()?;
+        if !held.is_file() {
+            return Ok(None);
+        }
+        // A previous holder can unlink the lock while we wait. A lock
+        // on the displaced inode wouldn't exclude the next writer.
+        if file.try_lock().is_ok()
+            && path
+                .symlink_metadata()
+                .is_ok_and(|m| (m.dev(), m.ino()) == (held.dev(), held.ino()))
+        {
+            return Ok(Some(file));
+        }
     }
-    Ok(Some(file))
+    bail!(
+        "another brew or fm process is installing {name} right now. Wait for it to finish, then try again"
+    )
 }
 
 /// Removes the staging directory when dropped, whatever happens.

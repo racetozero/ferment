@@ -136,6 +136,18 @@ eval "$(fm shellenv)"
 
 Run `fm help` for the full list, or `fm help <command>` for one command.
 
+### Apps that update themselves
+
+When a single-app cask marked `auto_updates` has already updated itself,
+`fm upgrade` can refresh its receipt without downloading or reinstalling
+the app. The same applies to `fm install` on an installed cask. If the
+app is ahead of the package index, `fm list --versions` shows the newest
+cask version ferment can verify.
+
+The install actions must still match. New uninstall and zap instructions
+are saved for later. Pinned casks, ambiguous installs, read-only commands
+and dry runs leave the receipt alone.
+
 ### Third-party taps
 
 ferment reads tap formulae and casks with its own Ruby interpreter. It never

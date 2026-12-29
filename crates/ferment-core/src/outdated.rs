@@ -169,34 +169,71 @@ pub fn auto_updates_outdated(
     current: &str,
     greedy: bool,
 ) -> bool {
+    auto_updates_status(raw_artifacts, metadata, installed, current, greedy, false)
+        == AppStatus::Outdated
+}
+
+/// Only positive evidence of a self-update can advance an installed receipt.
+/// An unreadable or ambiguous bundle is current for upgrade purposes alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppStatus {
+    Current,
+    Outdated,
+    SelfUpdated,
+}
+
+impl AppStatus {
+    fn from_outdated(outdated: bool) -> Self {
+        if outdated {
+            Self::Outdated
+        } else {
+            Self::Current
+        }
+    }
+}
+
+/// The upgrade planner also checks for self-updates when upgrades are disabled.
+pub fn auto_updates_status(
+    raw_artifacts: &[serde_json::Value],
+    metadata: &Path,
+    installed: &str,
+    current: &str,
+    greedy: bool,
+    check_self_update: bool,
+) -> AppStatus {
     let apps = raw_artifacts
         .iter()
         .filter(|artifact| artifact.get(0).and_then(|key| key.as_str()) == Some(":app"))
         .count();
     if apps != 1 || current == "latest" {
-        return greedy;
+        return AppStatus::from_outdated(greedy);
     }
-    (greedy || std::env::var_os("HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS").is_none())
-        && app_outdated(metadata, raw_artifacts, installed, current)
+    let upgrade = greedy || std::env::var_os("HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS").is_none();
+    if !upgrade && !check_self_update {
+        return AppStatus::Current;
+    }
+    let status = app_status(metadata, raw_artifacts, installed, current);
+    if !upgrade && status == AppStatus::Outdated {
+        AppStatus::Current
+    } else {
+        status
+    }
 }
 
-/// Whether the installed app of a single-app cask is older than `current`
-/// (brew's `auto_updates_bundle_outdated?`). An app that cannot be read is
-/// not outdated, as in brew. `raw_artifacts` are the current record's.
-fn app_outdated(
+fn app_status(
     metadata: &Path,
     raw_artifacts: &[serde_json::Value],
     installed: &str,
     current: &str,
-) -> bool {
+) -> AppStatus {
     let receipt =
         crate::cask::state::read_json(&metadata.join("INSTALL_RECEIPT.json")).unwrap_or_default();
     let appdir = crate::cask::state::read_json(&metadata.join("config.json"))
         .map(|value| crate::cask::CaskConfig::from_json(&value))
         .unwrap_or_else(|| crate::cask::CaskConfig::defaults(&crate::cask::home()))
         .dir("appdir");
-    // Casks installed before brew wrote cask receipts have none. brew reads
-    // the installed caskfile first; ferment's is empty, so use the record.
+    // For an old install without a receipt the current record can still
+    // help detect an upgrade. A refresh always requires installed evidence.
     let artifacts = crate::cask::state::receipt_artifacts(&receipt).unwrap_or_else(|| {
         let placeholders = crate::cask::record::Placeholders {
             appdir: appdir.to_string_lossy().into_owned(),
@@ -210,16 +247,19 @@ fn app_outdated(
             .collect()
     });
     let Some(app) = single_app(&artifacts, &appdir).and_then(|app| bundle_versions(&app)) else {
-        return false;
+        return AppStatus::Current;
     };
+    bundle_status(installed, current, &app, &recorded_versions(&receipt))
+}
+
+pub(crate) fn recorded_versions(receipt: &serde_json::Value) -> AppVersions {
     let field = |key: &str| {
         receipt
             .pointer(&format!("/source/{key}"))
             .and_then(|value| value.as_str())
             .map(str::to_owned)
     };
-    let recorded = (field("bundle_short_version"), field("bundle_version"));
-    bundle_outdated(installed, current, &app, &recorded)
+    (field("bundle_short_version"), field("bundle_version"))
 }
 
 /// Dot-separated numbers such as 4.1.4, the only versions brew orders by
@@ -275,12 +315,21 @@ pub fn bundle_outdated(
     app: &AppVersions,
     recorded: &AppVersions,
 ) -> bool {
+    bundle_status(installed, current, app, recorded) == AppStatus::Outdated
+}
+
+pub(crate) fn bundle_status(
+    installed: &str,
+    current: &str,
+    app: &AppVersions,
+    recorded: &AppVersions,
+) -> AppStatus {
     // brew ignores the placeholder versions "0" and "0.0".
     let short = app.0.as_deref().filter(|v| !["0", "0.0"].contains(v));
     let raw_build = app.1.as_deref().filter(|v| !["0", "0.0"].contains(v));
     let reported: Vec<&str> = [short, raw_build].into_iter().flatten().collect();
     if reported.is_empty() {
-        return false;
+        return AppStatus::Current;
     }
     let mut exact: Vec<String> = reported.iter().map(|value| (*value).to_owned()).collect();
     exact.push(reported.join(","));
@@ -310,7 +359,13 @@ pub fn bundle_outdated(
         }
     }
     if exact.iter().any(|version| version == current) {
-        return false;
+        // An unchanged bundle can match the catalog by coincidence (for
+        // example, its build number equals the new release number).
+        return if recorded != app && recorded_outdated(installed, current) {
+            AppStatus::SelfUpdated
+        } else {
+            AppStatus::Current
+        };
     }
     let tap_short = tap_versions
         .first()
@@ -327,13 +382,13 @@ pub fn bundle_outdated(
             .iter()
             .any(|order| matches!(order, Some(Ordering::Equal | Ordering::Greater)))
         {
-            return false;
+            return AppStatus::Current;
         }
         if comparisons
             .iter()
             .all(|order| *order == Some(Ordering::Less))
         {
-            return true;
+            return AppStatus::Outdated;
         }
     }
     // An app that still reports the versions recorded at install, or the
@@ -345,8 +400,38 @@ pub fn bundle_outdated(
             && (raw_build == Some(recorded_build) || build == Some(recorded_build))
     });
     if recorded == app || recorded_build_matches {
-        return recorded_outdated(installed, current);
+        return AppStatus::from_outdated(recorded_outdated(installed, current));
     }
+    // Beyond exact matches, only trust a strictly newer plain version
+    // with the same number of components in all three versions. In
+    // particular, a prerelease or one of several builds isn't proof.
+    if short_comparison == Some(Ordering::Greater)
+        && short.is_some_and(is_plain)
+        && is_plain(current)
+        && is_plain(installed)
+        && compare_strings(Some(installed), current) == Some(Ordering::Less)
+    {
+        return AppStatus::SelfUpdated;
+    }
+
+    AppStatus::from_outdated(bundle_version_outdated(
+        installed,
+        short,
+        build,
+        &tap_versions,
+        tap_short,
+        short_comparison,
+    ))
+}
+
+fn bundle_version_outdated(
+    installed: &str,
+    short: Option<&str>,
+    build: Option<&str>,
+    tap_versions: &[&str],
+    tap_short: &str,
+    short_comparison: Option<Ordering>,
+) -> bool {
     // Some apps split a cask version like 2.61-2057 across the two fields.
     if let (Some(short), Some(build)) = (short, build) {
         let combined = format!("{short}-{build}");
@@ -411,17 +496,21 @@ pub(crate) fn cask_candidate(
     installed: &str,
     current: &str,
     greedy: Greedy,
-    check_auto_updates: impl FnOnce(bool) -> bool,
-) -> bool {
+    check_auto_updates: impl FnOnce(bool) -> AppStatus,
+) -> AppStatus {
     if flags & cask_flags::DISABLED != 0 || current.is_empty() {
-        return false;
+        return AppStatus::Current;
     }
     if flags & cask_flags::VERSION_LATEST != 0 || current == "latest" {
-        return greedy.all || greedy.latest;
+        return AppStatus::from_outdated(greedy.all || greedy.latest);
     }
-    installed != current
-        && (flags & cask_flags::AUTO_UPDATES == 0
-            || check_auto_updates(greedy.all || greedy.auto_updates))
+    if installed == current {
+        AppStatus::Current
+    } else if flags & cask_flags::AUTO_UPDATES != 0 {
+        check_auto_updates(greedy.all || greedy.auto_updates)
+    } else {
+        AppStatus::Outdated
+    }
 }
 
 /// The outdated entry of an installed cask, or `None` when current.
@@ -444,15 +533,16 @@ pub fn cask(
             .parent()
             .and_then(Path::parent)
             .unwrap_or(&installed.metadata_dir);
-        auto_updates_outdated(
+        auto_updates_status(
             &raw_artifacts,
             metadata,
             &installed.version,
             current,
             greedy_auto,
+            false,
         )
     });
-    outdated.then(|| Outdated {
+    (outdated == AppStatus::Outdated).then(|| Outdated {
         name: installed.token.clone(),
         installed_versions: vec![installed.version.clone()],
         current_version: current.to_owned(),
@@ -613,6 +703,43 @@ mod tests {
                 }
             )
             .is_some()
+        );
+    }
+
+    #[test]
+    fn a_current_bundle_is_not_always_a_self_update() {
+        use AppStatus::{Current, Outdated, SelfUpdated};
+        let some = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+        for (old, new, short, build, expected) in [
+            ("2.0", "3.0", "3.0", "300", SelfUpdated),
+            ("2.0", "3.0", "3.1", "310", SelfUpdated),
+            ("2.0", "3.0-300", "3.0", "300", SelfUpdated),
+            ("2.0", "3.0,300", "3.0", "PS-300", SelfUpdated),
+            ("2.0,299", "2.0,300", "2.0", "300", SelfUpdated),
+            ("299", "300", "", "300", SelfUpdated),
+            ("2.0", "3.0,300", "3.0", "PS-301", Current),
+            ("2.0", "3.0,300,301", "3.0", "300", Current),
+            ("2.0", "3.0,300", "3.0", "", Current),
+            ("2.0", "3.0", "3.0 EAP 1", "301", Current),
+            ("2.0", "3.0", "3.1.0", "310", Current),
+            ("2", "3.0", "3.1", "310", Current),
+            ("2.0", "3.0", "0", "0.0", Current),
+            ("4.0", "3.0", "3.0", "300", Current),
+            ("3.0,301", "3.0,300", "3.0", "300", Current),
+            ("2.0", "3.0", "2.1", "210", Outdated),
+        ] {
+            assert_eq!(
+                bundle_status(old, new, &(some(short), some(build)), &(None, None)),
+                expected,
+                "{old} -> {new}, {short}/{build}"
+            );
+        }
+        let same_build = (some("2"), some("3"));
+        assert_eq!(bundle_status("2", "3", &same_build, &same_build), Current);
+        let unchanged = (some("3.1"), some("310"));
+        assert_eq!(
+            bundle_status("2.0", "3.0", &unchanged, &unchanged),
+            Outdated
         );
     }
 

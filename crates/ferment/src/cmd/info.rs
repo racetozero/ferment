@@ -347,6 +347,35 @@ mod human {
         Some(lines.join("\n") + "\n")
     }
 
+    /// Use the same installed kegs and version rules as the formula heading.
+    /// An alias keeps its declared name even when the rack has a different one.
+    fn pretty_dependency(
+        paths: &Paths,
+        name: &str,
+        core: Option<(&Index, FormulaId)>,
+        mark_missing: bool,
+    ) -> String {
+        if !term::stdout_is_tty() {
+            return name.to_owned();
+        }
+        if let Some((index, id)) = core
+            && let Some(rack) = installed::core_rack(paths, index.formula_name(id))
+        {
+            return if ferment_core::outdated::outdated_kegs(index, &rack, id).is_empty() {
+                term::pretty_installed(name)
+            } else {
+                term::pretty_upgradable(name)
+            };
+        }
+        if installed::rack_installed(paths, name) {
+            term::pretty_installed(name)
+        } else if mark_missing {
+            term::pretty_uninstalled(name)
+        } else {
+            name.to_owned()
+        }
+    }
+
     fn formula_info(ctx: &mut Ctx, id: FormulaId, out: &mut dyn std::io::Write) -> Result<()> {
         let config = ctx.config.clone();
         let paths = config.paths.clone();
@@ -491,10 +520,7 @@ mod human {
         writeln!(out, "{}", lines.join("\n"))?;
 
         // Dependencies.
-        let deps: Vec<(String, DepTags)> = index
-            .formula_deps(id)
-            .map(|edge| (edge.name.to_owned(), edge.tags))
-            .collect();
+        let deps: Vec<_> = index.formula_deps(id).collect();
         let kegs_from_source = rack.as_ref().is_some_and(|rack| {
             rack.kegs.iter().any(|keg| {
                 keg.receipt()
@@ -513,8 +539,10 @@ mod human {
             if kind == "build" && !kegs_from_source && !installs_from_source {
                 continue;
             }
-            let mut names: Vec<&str> = Vec::new();
-            for (dep, tags) in &deps {
+            let mut names = Vec::new();
+            let mut shown = Vec::new();
+            for dep in &deps {
+                let tags = dep.tags;
                 let wanted = match kind {
                     "build" => tags.has(DepTags::BUILD),
                     "required" => {
@@ -526,26 +554,29 @@ mod human {
                     "recommended" => tags.has(DepTags::RECOMMENDED),
                     _ => tags.has(DepTags::OPTIONAL),
                 };
-                if wanted && !names.contains(&dep.as_str()) {
-                    names.push(dep);
+                if !wanted || names.contains(&dep.name) {
+                    continue;
                 }
+                names.push(dep.name);
+                // Only mark a new requirement as missing if the installed
+                // version already needed it (when the receipt tells us).
+                let mark = match (kind, outdated, &tab_deps) {
+                    ("required", true, Some(runtime)) => runtime
+                        .iter()
+                        .any(|full| full == dep.name || installed::short_name(full) == dep.name),
+                    ("build" | "required", _, _) => installed,
+                    _ => false,
+                };
+                shown.push(pretty_dependency(
+                    &paths,
+                    dep.name,
+                    dep.id.map(|id| (index, id)),
+                    mark,
+                ));
             }
             if names.is_empty() {
                 continue;
             }
-            let mark = installed && (kind == "build" || kind == "required");
-            let shown: Vec<String> = names
-                .iter()
-                .map(|dep| {
-                    if installed::rack_installed(&paths, dep) {
-                        term::pretty_installed(dep)
-                    } else if mark {
-                        term::pretty_uninstalled(dep)
-                    } else {
-                        (*dep).to_owned()
-                    }
-                })
-                .collect();
             let mut title = kind.to_owned();
             title[..1].make_ascii_uppercase();
             dep_lines.push(format!("{title} ({}): {}", names.len(), shown.join(", ")));
@@ -1295,12 +1326,23 @@ mod human {
         let build = list(object.get("build_dependencies"));
         let required = list(object.get("dependencies"));
         if !build.is_empty() || !required.is_empty() {
+            // Never download an index just to decorate a tap's dependencies.
+            let index = if term::stdout_is_tty() {
+                super::super::services::cached_index(ctx)
+            } else {
+                None
+            };
+            let display = |name: &String| {
+                let core =
+                    index.and_then(|index| index.resolve_formula(name).map(|id| (index, id)));
+                pretty_dependency(paths, name, core, rack.is_some())
+            };
             writeln!(out, "{}", term::ohai_title("Dependencies"))?;
-            if !build.is_empty() {
-                writeln!(out, "Build: {}", build.join(", "))?;
-            }
-            if !required.is_empty() {
-                writeln!(out, "Required: {}", required.join(", "))?;
+            for (label, deps) in [("Build", build), ("Required", required)] {
+                if !deps.is_empty() {
+                    let shown: Vec<_> = deps.iter().map(display).collect();
+                    writeln!(out, "{label}: {}", shown.join(", "))?;
+                }
             }
         }
         if !text("caveats").is_empty() {
@@ -1712,7 +1754,10 @@ pub fn home(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
     let named = args.named()?;
     let mut targets: Vec<(String, String)> = Vec::new();
     if named.is_empty() {
-        targets.push(("Homebrew".to_owned(), "https://brew.sh".to_owned()));
+        targets.push((
+            "ferment".to_owned(),
+            env!("CARGO_PKG_REPOSITORY").to_owned(),
+        ));
     } else {
         let paths = ctx.config.paths.clone();
         let index = ctx.index()?;

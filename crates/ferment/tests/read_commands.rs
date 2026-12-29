@@ -172,7 +172,11 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fm"));
+        self.program(env!("CARGO_BIN_EXE_fm"))
+    }
+
+    fn program(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
         command
             .env_clear()
             .env("HOME", self.root.join("home"))
@@ -725,6 +729,407 @@ fn auto_updates_casks_follow_the_app_version() {
     }
 }
 
+fn self_updated_app(short: &str) -> Fixture {
+    let fixture = Fixture::new();
+    fixture.app_cask(
+        "selfupd",
+        "2.0",
+        serde_json::json!([{"app": ["Selfupd.app"]}]),
+        "Selfupd.app",
+        short,
+    );
+    std::os::unix::fs::symlink(
+        fixture.root.join("Applications/Selfupd.app"),
+        fixture.prefix().join("Caskroom/selfupd/2.0/Selfupd.app"),
+    )
+    .unwrap();
+    fixture
+}
+
+#[test]
+fn self_update_refreshes_only_during_a_real_upgrade_or_install() {
+    for args in [
+        &["upgrade", "--cask"][..],
+        &["upgrade", "--cask", "selfupd"],
+        &["install", "--cask", "selfupd"],
+    ] {
+        let fixture = self_updated_app("3.1");
+        let prefix = fixture.prefix();
+        let root = prefix.join("Caskroom/selfupd");
+        let receipt = root.join(".metadata/INSTALL_RECEIPT.json");
+        let original = std::fs::read(&receipt).unwrap();
+        for read in [
+            &["outdated", "--greedy", "--cask"][..],
+            &["list", "--cask", "--versions"],
+            &["info", "--cask", "--json=v2", "selfupd"],
+            &["upgrade", "--cask", "--dry-run"],
+            &["upgrade", "--cask", "--dry-run", "selfupd"],
+        ] {
+            let output = fixture.run(read);
+            assert!(output.status.success(), "{read:?}: {}", stderr(&output));
+            assert_eq!(std::fs::read(&receipt).unwrap(), original);
+        }
+        let output = fixture.run_env(
+            &["install", "--cask", "selfupd"],
+            "HOMEBREW_NO_INSTALL_UPGRADE",
+            "1",
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(std::fs::read(&receipt).unwrap(), original);
+
+        let output = fixture.run_env(args, "HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS", "1");
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        assert!(
+            root.join("3.0/Selfupd.app").is_symlink(),
+            "{args:?}: {}",
+            stdout(&output)
+        );
+        assert!(!root.join("2.0").exists());
+        assert!(!root.join(".metadata/2.0").exists());
+        assert!(
+            root.join(".metadata/3.0/20260101000000.000/Casks/selfupd.json")
+                .is_file()
+        );
+        let updated = std::fs::read(&receipt).unwrap();
+        let tab: serde_json::Value = serde_json::from_slice(&updated).unwrap();
+        assert_eq!(tab["source"]["version"], "3.0");
+        assert_eq!(
+            stdout(&fixture.run(&["list", "--versions", "--cask"])),
+            "selfupd 3.0\n"
+        );
+        assert!(fixture.run(args).status.success());
+        assert_eq!(std::fs::read(&receipt).unwrap(), updated);
+    }
+}
+
+#[test]
+fn self_update_matches_install_actions_and_refreshes_uninstall_steps() {
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let mut payload: Value = serde_json::from_str(PAYLOAD).unwrap();
+    let cask = &mut payload["casks"]["helper"];
+    cask["version"] = json!("3.0,300");
+    cask["raw_artifacts"] = json!([
+        [":app", ["Helper.app"]], [":binary", ["bin/example"]],
+        [":pkg", ["Helper.pkg"]], [":zap", {":trash": "~/new-cache"}],
+        [":uninstall", {":delete": "~/new-file"}]
+    ]);
+    let fixture = Fixture::with_payload(&payload.to_string());
+    let app = fixture.root.join("Applications/Helper.app");
+    let bin = fixture.prefix().join("bin/example");
+    let root = fixture.prefix().join("Caskroom/helper");
+    let metadata = root.join(".metadata");
+    let file = "20260101000000.000/Casks/helper.json";
+    let receipt = metadata.join("INSTALL_RECEIPT.json");
+    let original = json!([{"app":["Helper.app"]},{"binary":["bin/example"]},{"zap":[{"trash":"~/old-cache"}]}]);
+    fixture.app_cask("helper", "2.0,200", original, "Helper.app", "3.0");
+    let plist = app.join("Contents/Info.plist");
+    let data = fs::read_to_string(&plist).unwrap().replace(
+        "</dict>",
+        "<key>CFBundleVersion</key><string>PS-300</string></dict>",
+    );
+    fs::write(&plist, &data).unwrap();
+    let staged = root.join("2.0,200");
+    fs::create_dir_all(staged.join("bin")).unwrap();
+    fs::write(staged.join("bin/example"), "installed binary").unwrap();
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    symlink("../Caskroom/helper/2.0,200/bin/example", &bin).unwrap();
+    symlink(&app, staged.join("Helper.app")).unwrap();
+    let saved = json!({"artifacts":[
+        {"app":["Helper.app"],"target":app}, {"pkg":["Helper.pkg"]},
+        {"binary":["bin/example"],"target":bin}, {"zap":[{"trash":"~/old-cache"}]}
+    ]});
+    fs::write(metadata.join("2.0,200").join(file), saved.to_string()).unwrap();
+    let read = |p: &Path| serde_json::from_slice::<Value>(&fs::read(p).unwrap()).unwrap();
+    let mut tab = read(&receipt);
+    tab["time"] = json!(12345);
+    tab["installed_on_request"] = json!(false);
+    tab["runtime_dependencies"] = json!({"formula":[{"full_name":"libbar","version":"1.0"}]});
+    tab["source"]["bundle_short_version"] = json!("2.0");
+    tab["source"]["bundle_version"] = json!("200");
+    tab["source"]["custom"] = json!("keep");
+    fs::write(&receipt, tab.to_string()).unwrap();
+    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+    let stage_inode = fs::metadata(&staged).unwrap().ino();
+    let config = fs::read(metadata.join("config.json")).unwrap();
+    let args = ["upgrade", "--greedy", "--cask", "helper"];
+    let run = || fixture.run(&args);
+
+    // A dangling user link is neither proof of ownership nor an upgrade error.
+    let old_link = fs::read_link(&bin).unwrap();
+    fs::remove_file(&bin).unwrap();
+    symlink("missing-user-link", &bin).unwrap();
+    let skipped = run();
+    assert!(skipped.status.success(), "{}", stderr(&skipped));
+    assert_eq!(read(&receipt), tab);
+    assert_eq!(fs::read_link(&bin).unwrap(), Path::new("missing-user-link"));
+    fs::remove_file(&bin).unwrap();
+    symlink(old_link, &bin).unwrap();
+
+    let output = run();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let new = root.join("3.0,300");
+    assert!(new.is_dir(), "{} {}", stdout(&output), stderr(&output));
+    assert!(!staged.is_symlink() && !staged.exists());
+    assert_eq!(fs::metadata(&new).unwrap().ino(), stage_inode);
+    assert_eq!(fs::read_to_string(&bin).unwrap(), "installed binary");
+    assert_eq!(
+        fs::read_link(&bin).unwrap(),
+        Path::new("../Caskroom/helper/3.0,300/bin/example")
+    );
+    assert_eq!(fs::read_to_string(&plist).unwrap(), data);
+    assert_eq!(fs::read(metadata.join("config.json")).unwrap(), config);
+    assert_eq!(fs::metadata(&receipt).unwrap().mode() & 0o777, 0o600);
+    let after = read(&receipt);
+    assert_eq!(after["source"]["version"], "3.0,300");
+    assert_eq!(after["source"]["custom"], "keep");
+    assert!(after["source"].get("bundle_short_version").is_none());
+    assert!(after["source"].get("bundle_version").is_none());
+    for field in ["time", "installed_on_request", "runtime_dependencies"] {
+        assert_eq!(after[field], tab[field]);
+    }
+    assert_eq!(
+        after["uninstall_artifacts"],
+        json!([
+            {"uninstall":[{"delete":"~/new-file"}]}, {"app":["Helper.app"]},
+            {"binary":["bin/example"]},{"zap":[{"trash":"~/new-cache"}]}
+        ])
+    );
+    let definition = read(&metadata.join("3.0,300").join(file));
+    let actions = definition["artifacts"].as_array().unwrap();
+    assert!(actions.contains(&json!({"pkg":["Helper.pkg"]})));
+    assert!(actions.contains(&json!({"binary":["bin/example"],"target":bin})));
+    assert!(actions.contains(&json!({"zap":[{"trash":"~/new-cache"}]})));
+    assert!(!fixture.root.join("cache/downloads").exists());
+    assert!(run().status.success());
+    assert_eq!(read(&receipt), after);
+
+    // Another catalog must be able to use what the first refresh wrote.
+    payload["casks"]["helper"]["version"] = json!("3.1,310");
+    let next = Fixture::with_payload(&payload.to_string());
+    fs::write(
+        &plist,
+        data.replace("3.0", "3.1").replace("PS-300", "PS-310"),
+    )
+    .unwrap();
+    let output = fixture
+        .command()
+        .env("HOMEBREW_CACHE", next.root.join("cache"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(read(&receipt)["source"]["version"], "3.1,310");
+    assert_eq!(
+        fs::metadata(root.join("3.1,310")).unwrap().ino(),
+        stage_inode
+    );
+    assert_eq!(fs::read_to_string(bin).unwrap(), "installed binary");
+    assert!(!new.exists());
+    assert!(!next.root.join("cache/downloads").exists());
+}
+
+#[test]
+fn self_update_skips_ambiguous_or_unowned_installations() {
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    for case in [
+        "pin",
+        "version",
+        "occupied",
+        "backup",
+        "bridge",
+        "metadata",
+        "caskfile",
+        "redirect",
+        "broken",
+        "readonly",
+        "missing",
+        "extra",
+        "moved",
+        "app",
+        "duplicate",
+        "pkg",
+        "flight",
+    ] {
+        let fixture = self_updated_app("3.0");
+        let root = fixture.prefix().join("Caskroom/selfupd");
+        let metadata = root.join(".metadata");
+        let file = metadata.join("2.0/20260101000000.000/Casks/selfupd.json");
+        let receipt = metadata.join("INSTALL_RECEIPT.json");
+        let app = fixture.root.join("Applications/Selfupd.app");
+        let mut tab: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        let mut saved = json!({"artifacts":[{"app":["Selfupd.app"], "target":app}]});
+        match case {
+            "pin" => {
+                let pins = fixture.prefix().join("var/homebrew/pinned_casks");
+                fs::create_dir_all(&pins).unwrap();
+                symlink("missing", pins.join("selfupd")).unwrap();
+            }
+            "version" => tab["source"]["version"] = "1.0".into(),
+            "occupied" => symlink("missing", root.join("3.0")).unwrap(),
+            "backup" => fs::create_dir(root.join("2.0.upgrading")).unwrap(),
+            "bridge" => symlink("2.0", root.join("1.0")).unwrap(),
+            "metadata" => fs::create_dir(metadata.join("3.0")).unwrap(),
+            "caskfile" => saved = json!(null),
+            "redirect" => {
+                let external = fixture.root.join("external");
+                fs::rename(&metadata, &external).unwrap();
+                symlink(&external, &metadata).unwrap();
+            }
+            "broken" => {
+                let link = root.join("2.0/Selfupd.app");
+                fs::remove_file(&link).unwrap();
+                symlink("missing", link).unwrap();
+            }
+            "missing" => fs::remove_file(root.join("2.0/Selfupd.app")).unwrap(),
+            "extra" => fs::write(metadata.join("notes"), "keep").unwrap(),
+            "moved" => saved["artifacts"][0]["target"] = json!(fixture.root.join("Elsewhere.app")),
+            "app" => {
+                fs::create_dir_all(fixture.root.join("Applications/Other.app/Contents")).unwrap();
+                fs::copy(
+                    app.join("Contents/Info.plist"),
+                    fixture
+                        .root
+                        .join("Applications/Other.app/Contents/Info.plist"),
+                )
+                .unwrap();
+                tab["uninstall_artifacts"] = json!([{"app":["Other.app"]}]);
+            }
+            "duplicate" => {
+                saved["artifacts"] = json!([saved["artifacts"][0], saved["artifacts"][0]])
+            }
+            "pkg" => saved["artifacts"] = json!([saved["artifacts"][0],{"pkg":["Old.pkg"]}]),
+            "flight" => tab["uninstall_flight_blocks"] = true.into(),
+            "readonly" => {}
+            _ => unreachable!(),
+        }
+        fs::write(&receipt, tab.to_string()).unwrap();
+        fs::write(&file, saved.to_string()).unwrap();
+        let saved_dir = file.parent().unwrap();
+        let permissions = saved_dir.metadata().unwrap().permissions();
+        if case == "readonly" {
+            let mut mode = permissions.clone();
+            mode.set_readonly(true);
+            fs::set_permissions(saved_dir, mode).unwrap();
+        }
+        for args in [
+            &["upgrade", "--cask"][..],
+            &["upgrade", "--cask", "selfupd"],
+        ] {
+            let output = fixture.run(args);
+            assert!(output.status.success(), "{case}: {}", stderr(&output));
+            assert_eq!(
+                fs::read_to_string(&receipt).unwrap(),
+                tab.to_string(),
+                "{case}"
+            );
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                saved.to_string(),
+                "{case}"
+            );
+            assert!(root.join("2.0").is_dir(), "{case}");
+            assert!(!fixture.root.join("cache/downloads").exists(), "{case}");
+        }
+        if case == "readonly" {
+            fs::set_permissions(saved_dir, permissions).unwrap();
+        }
+    }
+}
+
+#[test]
+fn self_update_and_tab_share_the_cask_lock() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let fixture = self_updated_app("3.0");
+    let prefix = fixture.prefix();
+    let receipt = prefix.join("Caskroom/selfupd/.metadata/INSTALL_RECEIPT.json");
+    let mut tab: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    tab["installed_on_request"] = false.into();
+    tab["runtime_dependencies"] = serde_json::json!({"formula":[{"full_name":"libbar"}]});
+    fs::write(&receipt, tab.to_string()).unwrap();
+    let initial = fs::read(&receipt).unwrap();
+    let locks = prefix.join("var/homebrew/locks");
+    fs::create_dir_all(&locks).unwrap();
+    let lock = locks.join("selfupd.cask.lock");
+    let held = fs::File::create(&lock).unwrap();
+    held.try_lock().unwrap();
+    let upgrade = ["upgrade", "--cask"];
+    let tab = ["tab", "--cask", "--installed-on-request", "selfupd"];
+    for args in [&upgrade[..], &tab] {
+        let output = fixture.run(args);
+        assert!(!output.status.success());
+        assert!(
+            stderr(&output).contains("another brew or fm process"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    drop(held);
+    fs::remove_file(&lock).unwrap();
+    symlink(&receipt, &lock).unwrap();
+    assert!(!fixture.run(&upgrade).status.success());
+    assert_eq!(fs::read(&receipt).unwrap(), initial);
+    fs::remove_file(&lock).unwrap();
+    let output = fixture.run(&tab);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(fixture.run(&upgrade).status.success());
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+    assert_eq!(saved["source"]["version"], "3.0");
+    assert_eq!(saved["installed_on_request"], true);
+}
+
+#[test]
+fn self_update_keeps_the_tap_and_uses_its_definition() {
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let fixture = self_updated_app("3.1");
+    let tap = fixture
+        .prefix()
+        .join("Library/Taps/acme/homebrew-tools/Casks");
+    fs::create_dir_all(&tap).unwrap();
+    let file = tap.join("selfupd.rb");
+    fs::write(
+        &file,
+        r#"cask "selfupd" do
+  version "3.1"
+  sha256 :no_check
+  url "https://example.invalid/archive.zip"
+  auto_updates true
+  app "Selfupd.app"
+end
+"#,
+    )
+    .unwrap();
+    let trust = fixture.root.join("home/.homebrew");
+    fs::create_dir_all(&trust).unwrap();
+    fs::write(
+        trust.join("trust.json"),
+        r#"{"trustedcasks":["acme/tools/selfupd"]}"#,
+    )
+    .unwrap();
+    let receipt = fixture
+        .prefix()
+        .join("Caskroom/selfupd/.metadata/INSTALL_RECEIPT.json");
+    let read = || serde_json::from_slice::<Value>(&fs::read(&receipt).unwrap()).unwrap();
+    let mut tab = read();
+    tab["source"]["tap"] = json!("acme/tools");
+    fs::write(&receipt, tab.to_string()).unwrap();
+    let output = fixture.run(&["upgrade", "--cask"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let source = &read()["source"];
+    assert_eq!(source["version"], "3.1", "{}", stderr(&output));
+    assert_eq!(source["tap"], "acme/tools");
+    assert_eq!(source["path"], json!(file));
+}
+
 #[test]
 fn missing_lists_absent_runtime_dependencies() {
     let fixture = Fixture::new();
@@ -777,6 +1182,127 @@ fn search_matches_names_and_fails_without_hits() {
         stdout(&fixture.run(&["desc", "foo-alias"])),
         "foo: Foo tool\n"
     );
+}
+
+// script(1) gives fm a real terminal while the test captures its output.
+fn terminal_info(fixture: &Fixture, name: &str, emoji: bool) -> String {
+    let mut command = fixture.program("script");
+    #[cfg(target_os = "macos")]
+    command.args(["-q", "/dev/null", env!("CARGO_BIN_EXE_fm"), "info", name]);
+    #[cfg(not(target_os = "macos"))]
+    command
+        .env("FM_BIN", env!("CARGO_BIN_EXE_fm"))
+        .env("FM_NAME", name)
+        .args(["-qec", r#""$FM_BIN" info "$FM_NAME""#, "/dev/null"]);
+    if !emoji {
+        command.env("HOMEBREW_NO_EMOJI", "1");
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    stdout(&output)
+}
+
+#[test]
+fn info_marks_outdated_dependencies_only_on_a_terminal() {
+    let fixture = Fixture::new();
+    fixture.keg("libbar", "1.0", true, false, &[]);
+    let text = terminal_info(&fixture, "foo", true);
+    assert!(text.contains("Required (1): libbar ↑"), "{text}");
+    fixture.keg("foo", "1.2_1", true, true, &["libbar"]);
+    let text = terminal_info(&fixture, "foo", false);
+    assert!(text.contains("Required (1): libbar (upgradable)"), "{text}");
+    let piped = stdout(&fixture.run(&["info", "foo"]));
+    assert!(piped.contains("Required (1): libbar\n"), "{piped}");
+
+    fixture.keg("libbar", "2.0", true, false, &[]);
+    let text = terminal_info(&fixture, "foo", true);
+    assert!(text.contains("Required (1): libbar ✔"), "{text}");
+}
+
+#[test]
+fn info_checks_the_resolved_dependency_and_the_installed_requirements() {
+    let mut payload: serde_json::Value = serde_json::from_str(PAYLOAD).unwrap();
+    payload["formula_aliases"]["bar-alias"] = "libbar".into();
+    payload["formulae"]["foo"]["stable_dependencies"] =
+        serde_json::json!(["bar-alias", "lonely", {"buildtool": ":optional"}]);
+    let fixture = Fixture::with_payload(&payload.to_string());
+    fixture.keg("foo", "1.0", true, true, &[]);
+    fixture.keg("libbar", "1.0", true, false, &[]);
+    fixture.keg("buildtool", "1.0", true, false, &[]);
+    set_tap(&fixture, "buildtool", "1.0", "acme/tools");
+    let text = terminal_info(&fixture, "foo", true);
+    assert!(
+        text.lines()
+            .any(|l| l.ends_with("Required (2): bar-alias ↑, lonely")),
+        "{text}"
+    );
+    assert!(text.contains("Optional (1): buildtool ✔"), "{text}");
+    fixture.keg("foo", "1.1", true, true, &["homebrew/core/lonely"]);
+    let text = terminal_info(&fixture, "foo", true);
+    assert!(
+        text.contains("Required (2): bar-alias ↑, lonely ✘"),
+        "{text}"
+    );
+}
+
+#[test]
+fn info_uses_only_cached_core_versions_for_a_tap_formula() {
+    let fixture = Fixture::new();
+    let dir = fixture
+        .prefix()
+        .join("Library/Taps/acme/homebrew-tools/Formula");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("widget.rb"),
+        r#"class Widget < Formula
+  url "https://widget.example/widget-1.0.tar.gz"
+  sha256 "aa"
+  depends_on "libbar"
+end
+"#,
+    )
+    .unwrap();
+    let trust = fixture.root.join("home/.homebrew");
+    std::fs::create_dir_all(&trust).unwrap();
+    std::fs::write(
+        trust.join("trust.json"),
+        r#"{"trustedformulae":["acme/tools/widget"]}"#,
+    )
+    .unwrap();
+    fixture.keg("libbar", "1.0", true, false, &[]);
+    let text = terminal_info(&fixture, "acme/tools/widget", true);
+    assert!(text.contains("Required: libbar ↑"), "{text}");
+    std::fs::remove_dir_all(fixture.root.join("cache")).unwrap();
+    let text = terminal_info(&fixture, "acme/tools/widget", true);
+    assert!(text.contains("Required: libbar ✔"), "{text}");
+    assert!(!fixture.root.join("cache/api").exists());
+}
+
+#[test]
+fn home_docs_and_man_point_to_ferment() {
+    let fixture = Fixture::new();
+    let open = |args: &[&str]| {
+        let out = fixture.run_env(args, "HOMEBREW_BROWSER", "/bin/echo");
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let repo = env!("CARGO_PKG_REPOSITORY");
+    for command in ["home", "homepage"] {
+        assert_eq!(
+            open(&[command]),
+            format!("Opening ferment homepage\n{repo}\n")
+        );
+    }
+    let docs = format!("{repo}/blob/main/README.md");
+    assert_eq!(open(&["docs"]), format!("{docs}\n"));
+    let man = stdout(&fixture.run(&["man"]));
+    assert!(man.contains(&docs));
+    assert!(man.contains("https://docs.brew.sh"));
+
+    let packages = open(&["home", "foo", "app"]);
+    assert!(packages.contains("https://foo.example\n"));
+    assert!(packages.contains("https://app.example\n"));
+    assert!(!packages.contains(repo));
 }
 
 #[test]
@@ -900,6 +1426,36 @@ fn shellenv_does_not_duplicate_infopath() {
     assert_eq!(twice(Some(&similar)), format!("{info}:{similar}"));
     let existing = format!("/docs:{info}:/more");
     assert_eq!(twice(Some(&existing)), existing);
+}
+
+#[test]
+fn doctor_reports_the_active_prefix_and_path() {
+    let fixture = Fixture::new();
+    let bin = fixture.prefix().join("bin").display().to_string();
+    let check = ["doctor", "check_user_path_2"];
+    let ready = fixture.run_env(&check, "PATH", &bin);
+    assert!(ready.status.success(), "{}", stderr(&ready));
+    assert_eq!(stdout(&ready), "Your system is ready to ferment.\n");
+
+    let missing = fixture.run(&check);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr(&missing).contains(&format!("{bin} was not found in your PATH")));
+    assert!(stderr(&missing).contains("ferment maintainers"));
+
+    let prefix = fixture
+        .root
+        .join("a-longer-than-default-installation-prefix");
+    let warning = fixture
+        .command()
+        .env("FERMENT_PREFIX", &prefix)
+        .args(["doctor", "check_homebrew_prefix"])
+        .output()
+        .unwrap();
+    assert_eq!(warning.status.code(), Some(1));
+    assert!(stderr(&warning).contains(&prefix.display().to_string()));
+    assert!(!stderr(&warning).contains("uninstalling Homebrew"));
+    assert!(stdout(&warning).contains("Support-Tiers#tier-3"));
+    assert!(stdout(&warning).contains(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues")));
 }
 
 #[test]
