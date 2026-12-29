@@ -522,7 +522,7 @@ pub fn upgrade(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         &options,
         cask_flags,
     )?;
-    code |= super::cask::refresh(ctx, &self_updates)?;
+    code |= super::cask::refresh(ctx, &self_updates, false)?;
     // brew upgrades itself in `brew update`; ferment's `fm update` only
     // refreshes package data, so a full `fm upgrade` also upgrades ferment.
     if names.is_empty() && !cask_only {

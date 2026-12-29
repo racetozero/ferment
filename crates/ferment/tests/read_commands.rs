@@ -1023,6 +1023,13 @@ fn self_update_skips_ambiguous_or_unowned_installations() {
         ] {
             let output = fixture.run(args);
             assert!(output.status.success(), "{case}: {}", stderr(&output));
+            // Only a named cask gets the warning, with the command that helps.
+            assert_eq!(
+                stderr(&output).contains("fm reinstall --cask selfupd"),
+                args.contains(&"selfupd"),
+                "{case}: {}",
+                stderr(&output)
+            );
             assert_eq!(
                 fs::read_to_string(&receipt).unwrap(),
                 tab.to_string(),
