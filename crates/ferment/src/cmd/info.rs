@@ -521,12 +521,7 @@ mod human {
 
         // Dependencies.
         let deps: Vec<_> = index.formula_deps(id).collect();
-        let kegs_from_source = rack.as_ref().is_some_and(|rack| {
-            rack.kegs.iter().any(|keg| {
-                keg.receipt()
-                    .is_some_and(|receipt| receipt.poured_from_bottle != Some(true))
-            })
-        });
+        let kegs_from_source = rack.as_ref().is_some_and(Rack::built_from_source);
         let installs_from_source =
             !installed && flags & formula_flags::HAS_BOTTLE == 0 && stable.is_some();
         let tab_deps: Option<Vec<String>> = rack
@@ -1323,7 +1318,12 @@ mod human {
             lines.extend(versions_section(&rows));
         }
         writeln!(out, "{}", lines.join("\n"))?;
-        let build = list(object.get("build_dependencies"));
+        // As for core formulae, a bottle needs no build dependencies.
+        let from_source = rack.as_ref().map_or(
+            object.pointer("/versions/bottle") != Some(&Value::Bool(true)),
+            Rack::built_from_source,
+        );
+        let build = list(object.get("build_dependencies").filter(|_| from_source));
         let required = list(object.get("dependencies"));
         if !build.is_empty() || !required.is_empty() {
             // Never download an index just to decorate a tap's dependencies.

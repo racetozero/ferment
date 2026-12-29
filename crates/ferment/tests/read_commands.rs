@@ -1279,6 +1279,55 @@ end
 }
 
 #[test]
+fn info_shows_build_dependencies_of_a_tap_formula_only_for_a_source_build() {
+    let fixture = Fixture::new();
+    let dir = fixture
+        .prefix()
+        .join("Library/Taps/acme/homebrew-tools/Formula");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("widget.rb"),
+        r#"class Widget < Formula
+  url "https://widget.example/widget-1.0.tar.gz"
+  sha256 "aa"
+  depends_on "buildtool" => :build
+  depends_on "libbar"
+end
+"#,
+    )
+    .unwrap();
+    let trust = fixture.root.join("home/.homebrew");
+    std::fs::create_dir_all(&trust).unwrap();
+    std::fs::write(
+        trust.join("trust.json"),
+        r#"{"trustedformulae":["acme/tools/widget"]}"#,
+    )
+    .unwrap();
+    let info = || terminal_info(&fixture, "acme/tools/widget", true);
+    let text = info();
+    assert!(text.contains("Build: buildtool"), "{text}");
+    assert!(!text.contains("buildtool ✘"), "{text}");
+
+    fixture.keg("libbar", "2.0", true, false, &[]);
+    fixture.keg("widget", "1.0", true, true, &["libbar"]);
+    set_tap(&fixture, "widget", "1.0", "acme/tools");
+    let text = info();
+    assert!(!text.contains("Build:"), "{text}");
+    assert!(text.contains("Required: libbar ✔"), "{text}");
+
+    let receipt = fixture
+        .prefix()
+        .join("Cellar/widget/1.0/INSTALL_RECEIPT.json");
+    let built = std::fs::read_to_string(&receipt).unwrap().replace(
+        "\"poured_from_bottle\":true",
+        "\"poured_from_bottle\":false",
+    );
+    std::fs::write(&receipt, built).unwrap();
+    let text = info();
+    assert!(text.contains("Build: buildtool ✘"), "{text}");
+}
+
+#[test]
 fn home_docs_and_man_point_to_ferment() {
     let fixture = Fixture::new();
     let open = |args: &[&str]| {
