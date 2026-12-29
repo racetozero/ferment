@@ -26,7 +26,7 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"FMIDX\0\0\x04";
+const MAGIC: &[u8; 8] = b"FMIDX\0\0\x05";
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -62,6 +62,14 @@ pub mod formula_flags {
     pub const KEG_ONLY: u32 = 2;
     pub const DEPRECATED: u32 = 4;
     pub const DISABLED: u32 = 8;
+    /// The record has the member `oldnames`.
+    pub const HAS_OLD_NAMES: u32 = 16;
+    /// The record has a member that starts with `service_`.
+    pub const HAS_SERVICE: u32 = 32;
+    /// The record has the key `:linux` somewhere.
+    pub const MENTIONS_LINUX: u32 = 64;
+    /// The record has the key `:macos` somewhere.
+    pub const MENTIONS_MACOS: u32 = 128;
 }
 
 /// Bit flags stored per cask.
@@ -94,6 +102,8 @@ pub struct Index {
     /// `(offset, length)` of every section in the file.
     ranges: [(u64, u64); SECTION_COUNT],
     loaded: [std::sync::OnceLock<Vec<u8>>; SECTION_COUNT],
+    strings: std::sync::OnceLock<String>,
+    text: std::sync::OnceLock<String>,
     payload: Range<u64>,
     pub meta: IndexMeta,
 }
@@ -154,6 +164,8 @@ impl Index {
             file,
             ranges: raw,
             loaded: Default::default(),
+            strings: Default::default(),
+            text: Default::default(),
             payload: payload_offset..payload_offset + payload_len,
             meta: IndexMeta::default(),
         };
@@ -174,32 +186,38 @@ impl Index {
     }
 
     fn section(&self, section: Section) -> &[u8] {
-        self.loaded[section as usize].get_or_init(|| {
-            let (offset, len) = self.ranges[section as usize];
-            let mut bytes = vec![0u8; len as usize];
-            // `open` checked that every section lies inside the file; a read
-            // error now (the file was replaced mid-command) reads as empty,
-            // which makes lookups find nothing rather than wrong data.
-            if self.file.read_exact_at(&mut bytes, offset).is_err() {
-                bytes.clear();
-            }
-            bytes
-        })
+        self.loaded[section as usize].get_or_init(|| self.read_section(section))
+    }
+
+    fn read_section(&self, section: Section) -> Vec<u8> {
+        let (offset, len) = self.ranges[section as usize];
+        let mut bytes = vec![0u8; len as usize];
+        // `open` checked that every section lies inside the file; a read
+        // error now (the file was replaced mid-command) reads as empty,
+        // which makes lookups find nothing rather than wrong data.
+        if self.file.read_exact_at(&mut bytes, offset).is_err() {
+            bytes.clear();
+        }
+        bytes
+    }
+
+    /// A section that was written from `&str` values. It is checked once as
+    /// a whole, because a search looks at every string in it.
+    fn read_strings(&self, section: Section) -> String {
+        String::from_utf8(self.read_section(section)).unwrap_or_default()
     }
 
     fn string(&self, offset: u32, len: u32) -> &str {
-        Self::utf8(self.section(Section::Strings), offset, len)
+        self.strings
+            .get_or_init(|| self.read_strings(Section::Strings))
+            .get(offset as usize..offset as usize + len as usize)
+            .unwrap_or("")
     }
 
     fn text(&self, offset: u32, len: u32) -> &str {
-        Self::utf8(self.section(Section::Text), offset, len)
-    }
-
-    fn utf8(table: &[u8], offset: u32, len: u32) -> &str {
-        // Strings were written from valid UTF-8 `&str` values.
-        table
-            .get(offset as usize..(offset as usize + len as usize))
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        self.text
+            .get_or_init(|| self.read_strings(Section::Text))
+            .get(offset as usize..offset as usize + len as usize)
             .unwrap_or("")
     }
 
@@ -673,8 +691,15 @@ pub(crate) fn uses_from_macos_needed(platform: &Platform, since: Option<&str>) -
     since_major.is_some_and(|since_major| running < since_major)
 }
 
-/// Build the index file bytes from a verified payload.
-pub fn build(payload: &str, platform: &Platform, source: (u64, u64)) -> Result<Vec<u8>> {
+/// Build the index of a verified payload and write it to `path`. `source` is
+/// the fingerprint of the signed file ([`Index::source_fingerprint`]).
+pub fn write(path: &Path, payload: &str, platform: &Platform, source: (u64, u64)) -> Result<()> {
+    let tables = tables(payload, platform, source)?;
+    crate::store::write_parts_atomic(path, &[&tables, payload.as_bytes()])
+}
+
+/// The bytes of the index file up to the payload, which is the rest of it.
+fn tables(payload: &str, platform: &Platform, source: (u64, u64)) -> Result<Vec<u8>> {
     let parsed: Payload<'_> =
         serde_json::from_str(payload).context("parse the Homebrew API payload")?;
 
@@ -692,9 +717,21 @@ pub fn build(payload: &str, platform: &Platform, source: (u64, u64)) -> Result<V
         .iter()
         .map(|(name, raw)| (name.as_ref(), *raw))
         .collect();
-    let lites: Vec<FormulaLite<'_>> = records
+    let lites: Vec<(FormulaLite<'_>, u32)> = records
         .par_iter()
-        .map(|(_, raw)| serde_json::from_str(raw.get()).unwrap_or_default())
+        .map(|(_, raw)| {
+            // What a query would else read the whole record for.
+            let flags = [
+                ("\"oldnames\"", formula_flags::HAS_OLD_NAMES),
+                ("\"service_", formula_flags::HAS_SERVICE),
+                ("\":linux\"", formula_flags::MENTIONS_LINUX),
+                ("\":macos\"", formula_flags::MENTIONS_MACOS),
+            ]
+            .into_iter()
+            .filter(|(text, _)| raw.get().contains(text))
+            .fold(0, |flags, (_, flag)| flags | flag);
+            (serde_json::from_str(raw.get()).unwrap_or_default(), flags)
+        })
         .collect();
     let cask_records: Vec<(&str, &RawValue)> = parsed
         .casks
@@ -715,7 +752,7 @@ pub fn build(payload: &str, platform: &Platform, source: (u64, u64)) -> Result<V
     let mut deps = Vec::new();
     let mut dep_count = 0u32;
 
-    for ((name, raw), lite) in records.iter().zip(&lites) {
+    for ((name, raw), (lite, mentions)) in records.iter().zip(&lites) {
         let (name_off, name_len) = builder.intern(name);
         let (desc_off, desc_len) = builder.text(lite.desc.as_deref().unwrap_or(""));
         let (ver_off, ver_len) = builder.intern(lite.stable_version.as_deref().unwrap_or(""));
@@ -745,7 +782,7 @@ pub fn build(payload: &str, platform: &Platform, source: (u64, u64)) -> Result<V
                 push_dep(&mut builder, &dep_name, tags.0 | DepTags::USES_FROM_MACOS);
             }
         }
-        let mut flags = 0;
+        let mut flags = *mentions;
         if lite.bottle_checksum.is_some() {
             flags |= formula_flags::HAS_BOTTLE;
         }
@@ -865,7 +902,8 @@ pub fn build(payload: &str, platform: &Platform, source: (u64, u64)) -> Result<V
         &meta,
         payload.as_bytes(),
     ];
-    let total: usize = HEADER_LEN + parts.iter().map(|part| part.len()).sum::<usize>();
+    let [tables @ .., _] = parts;
+    let total: usize = HEADER_LEN + tables.iter().map(|part| part.len()).sum::<usize>();
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&source.0.to_le_bytes());
@@ -876,8 +914,8 @@ pub fn build(payload: &str, platform: &Platform, source: (u64, u64)) -> Result<V
         out.extend_from_slice(&(part.len() as u64).to_le_bytes());
         offset += part.len() as u64;
     }
-    for part in parts {
-        out.extend_from_slice(part);
+    for table in tables {
+        out.extend_from_slice(table);
     }
     Ok(out)
 }
@@ -893,49 +931,6 @@ impl Index {
                 self.string(u32_at(table, at + 8), u32_at(table, at + 12)),
             )
         })
-    }
-
-    /// Formulae whose record JSON contains `needle`. Reads the formula part of
-    /// the payload in large sequential chunks instead of one read per record,
-    /// which is faster when many records must be checked.
-    pub fn formulae_containing(&self, needle: &[u8]) -> Result<Vec<FormulaId>> {
-        let mut ranges: Vec<(u64, u64, FormulaId)> = (0..self.formula_count())
-            .map(|id| {
-                let start = u64::from(self.formula_field(id, 8));
-                (start, start + u64::from(self.formula_field(id, 9)), id)
-            })
-            .collect();
-        ranges.sort_unstable();
-        let (Some(first), Some(last)) = (ranges.first(), ranges.iter().map(|range| range.1).max())
-        else {
-            return Ok(Vec::new());
-        };
-        const CHUNK: u64 = 4 << 20;
-        let overlap = needle.len().saturating_sub(1) as u64;
-        let mut found = Vec::new();
-        let mut at = first.0;
-        let mut buffer = Vec::new();
-        while at < last {
-            let len = (CHUNK + overlap).min(last - at);
-            buffer.resize(len as usize, 0);
-            self.file
-                .read_exact_at(&mut buffer, self.payload.start + at)
-                .context("read the formula records of the package index")?;
-            for hit in memchr::memmem::find_iter(&buffer, needle) {
-                let offset = at + hit as u64;
-                let slot = ranges.partition_point(|range| range.0 <= offset);
-                if let Some(range) = slot.checked_sub(1).map(|slot| ranges[slot])
-                    && offset < range.1
-                    && found.last() != Some(&range.2)
-                {
-                    found.push(range.2);
-                }
-            }
-            at += CHUNK;
-        }
-        found.sort_unstable();
-        found.dedup();
-        Ok(found)
     }
 
     /// Every `(old token, new token)` pair of the cask rename table.
@@ -978,10 +973,9 @@ mod tests {
 "cask_renames":{},"formula_tap_migrations":{},"cask_tap_migrations":{}}"#;
 
     fn open_built(platform: &Platform) -> (tempfile::TempDir, Index) {
-        let bytes = build(PAYLOAD, platform, (1, 2)).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index");
-        std::fs::write(&path, bytes).unwrap();
+        write(&path, PAYLOAD, platform, (1, 2)).unwrap();
         let index = Index::open(&path).unwrap();
         (dir, index)
     }

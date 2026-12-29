@@ -513,9 +513,8 @@ mod tests {
             arch: Arch::Arm64,
             macos_version: Some((15, 0)),
         };
-        let bytes = crate::index::build(PAYLOAD, &platform, (1, 2)).unwrap();
         let index_path = dir.path().join("index");
-        std::fs::write(&index_path, bytes).unwrap();
+        crate::index::write(&index_path, PAYLOAD, &platform, (1, 2)).unwrap();
         let mut paths = Paths::from_env(&platform);
         paths.prefix = dir.path().join("prefix");
         paths.cellar = paths.prefix.join("Cellar");

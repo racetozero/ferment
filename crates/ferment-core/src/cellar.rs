@@ -39,10 +39,13 @@ impl Keg {
 }
 
 /// The threads that read directories and receipts. Opening a file takes a
-/// kernel-wide lock on macOS, so more threads than this only add work.
+/// kernel-wide lock on macOS: more than four threads save almost no time and
+/// use much more of the processor.
 static SCANNERS: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)
+        // As much as the main thread has: a scan may evaluate a formula.
+        .stack_size(8 << 20)
         .build()
         .expect("start 4 threads to read the Cellar; raise the process limit (`ulimit -u`)")
 });

@@ -6,7 +6,7 @@ use super::Ctx;
 use crate::args::Args;
 use anyhow::{Result, bail};
 use ferment_core::config::Paths;
-use ferment_core::index::Index;
+use ferment_core::index::{Index, formula_flags};
 use ferment_core::query::installed;
 use ferment_core::query::names::{self, Only};
 use ferment_core::query::{spell, term};
@@ -104,13 +104,17 @@ fn inspect(text: &str) -> String {
 /// Whether the record of a formula declares `depends_on :linux` (on macOS)
 /// or `depends_on :macos` (on Linux), so it cannot be installed here.
 fn wrong_platform(index: &Index, id: u32, macos: bool) -> bool {
+    let mention = if macos {
+        formula_flags::MENTIONS_LINUX
+    } else {
+        formula_flags::MENTIONS_MACOS
+    };
+    if index.formula_flags(id) & mention == 0 {
+        return false;
+    }
     let Ok(bytes) = index.formula_json(id) else {
         return false;
     };
-    let marker: &[u8] = if macos { b"\":linux\"" } else { b"\":macos\"" };
-    if !memchr_contains(&bytes, marker) {
-        return false;
-    }
     #[derive(serde::Deserialize)]
     struct Deps {
         #[serde(default)]
@@ -214,13 +218,6 @@ fn search_formulae(index: &Index, paths: &Paths, query: &Query, raw: &str) -> Ve
     let racks: HashSet<String> = ferment_core::cellar::rack_names(paths)
         .into_iter()
         .collect();
-    // With many hits, find the few records that name the other platform in
-    // one sequential pass instead of reading every record.
-    let marker: &[u8] = if macos { b"\":linux\"" } else { b"\":macos\"" };
-    let suspects: Option<HashSet<u32>> = (results.len() > 64)
-        .then(|| index.formulae_containing(marker).ok())
-        .flatten()
-        .map(|ids| ids.into_iter().collect());
     results
         .iter()
         .filter_map(|name| {
@@ -235,18 +232,15 @@ fn search_formulae(index: &Index, paths: &Paths, query: &Query, raw: &str) -> Ve
             // A rack from another tap under the same name does not install
             // the core formula.
             let installed = racks.contains(target) && installed::core_rack(paths, target).is_some();
-            let suspect = suspects
-                .as_ref()
-                .is_none_or(|suspects| suspects.contains(&id));
-            if !installed && suspect && wrong_platform(index, id, macos) {
+            if !installed && wrong_platform(index, id, macos) {
                 return None;
             }
             let flags = index.formula_flags(id);
             Some(decorate(
                 name,
                 installed,
-                flags & ferment_core::index::formula_flags::DEPRECATED != 0,
-                flags & ferment_core::index::formula_flags::DISABLED != 0,
+                flags & formula_flags::DEPRECATED != 0,
+                flags & formula_flags::DISABLED != 0,
             ))
         })
         .collect()

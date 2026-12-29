@@ -7,7 +7,7 @@ use crate::args::Args;
 use anyhow::{Context as _, Result, bail};
 use ferment_core::api::FormulaRecord;
 use ferment_core::cellar;
-use ferment_core::index::{self, Index};
+use ferment_core::index::{self, Index, formula_flags};
 use ferment_core::services::{Jobs, Manager, Service, ServiceSpec, System, plist_label};
 use ferment_core::ui;
 use serde_json::Value;
@@ -66,10 +66,10 @@ fn spec_for(
 ) -> Option<ServiceSpec> {
     let index = index?;
     let id = index.formula_id(name)?;
-    let json = index.formula_json(id).ok()?;
-    if !std::str::from_utf8(&json).is_ok_and(|text| text.contains("\"service_")) {
+    if index.formula_flags(id) & formula_flags::HAS_SERVICE == 0 {
         return None;
     }
+    let json = index.formula_json(id).ok()?;
     let keg = cellar::current_keg(&sys.paths, name);
     let tap = keg
         .as_ref()
@@ -108,13 +108,16 @@ fn available(ctx: &mut Ctx, sys: &System) -> Vec<(String, Option<ServiceSpec>)> 
     let names = cellar::installed_formulae(&sys.paths);
     let config = ctx.config.clone();
     let index = cached_index(ctx);
+    let specs = cellar::scan(&names, |name| {
+        let spec = spec_for(index, &config, sys, name);
+        Service::new(sys, name, spec.clone())
+            .is_service()
+            .then_some(spec)
+    });
     names
         .into_iter()
-        .map(|name| {
-            let spec = spec_for(index, &config, sys, &name);
-            (name, spec)
-        })
-        .filter(|(name, spec)| Service::new(sys, name, spec.clone()).is_service())
+        .zip(specs)
+        .filter_map(|(name, spec)| Some((name, spec?)))
         .collect()
 }
 
