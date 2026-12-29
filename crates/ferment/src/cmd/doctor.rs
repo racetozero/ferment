@@ -1,5 +1,5 @@
-//! `doctor`: brew's most useful diagnostic checks, with brew's warning text,
-//! plus two ferment checks (stale staging directories, an old package index).
+//! `doctor`: Homebrew diagnostics plus checks for stale ferment staging
+//! directories and an old package index.
 //! Exits 1 when any check finds a problem.
 
 use super::Ctx;
@@ -309,7 +309,7 @@ pub fn doctor(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
                     ("", "")
                 };
                 eprintln!(
-                    "{bold}Please note that these warnings are just used to help the Homebrew maintainers\nwith debugging if you file an issue. If everything you use Homebrew for is\nworking fine: please don't worry or file an issue; just ignore this. Thanks!{reset}"
+                    "{bold}These warnings help the ferment maintainers diagnose problems.\nIf everything works, you can ignore them.{reset}"
                 );
             }
             eprintln!();
@@ -335,10 +335,11 @@ pub fn doctor(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
         return Ok(u8::from(failed));
     }
     if !failed {
-        println!("Your system is ready to brew.");
+        println!("Your system is ready to ferment.");
     } else if tier > 1 {
         print!(
-            "This is a Tier {tier} configuration:\n  https://docs.brew.sh/Support-Tiers#tier-{tier}\nPlease do not file Homebrew issues for problems specific to Tier {tier}.\nAsk the community on Homebrew Discussions:\n  https://github.com/orgs/Homebrew/discussions\n"
+            "Homebrew support tier {tier}\n  https://docs.brew.sh/Support-Tiers#tier-{tier}\nReport ferment issues at {}/issues\n",
+            env!("CARGO_PKG_REPOSITORY")
         );
     }
     Ok(u8::from(failed))
@@ -595,7 +596,7 @@ fn check_for_config_scripts(doctor: &mut Doctor<'_>) -> Option<Finding> {
     Some(Finding::new(
         indented(
             &scripts,
-            "\"config\" scripts exist outside your system or Homebrew directories.\n`./configure` scripts often look for *-config scripts to determine if\nsoftware packages are installed, and which additional flags to use when\ncompiling and linking.\n\nHaving additional scripts in your path can confuse software installed via\nHomebrew if the config script overrides a system or Homebrew-provided\nscript of the same name. We found the following \"config\" scripts:\n",
+            "These config scripts are outside the system and package directories.\nThey can override scripts of the same name and cause `./configure` to\nuse the wrong compiler or linker flags.\n",
         ),
         None,
     ))
@@ -743,11 +744,12 @@ fn check_homebrew_prefix(doctor: &mut Doctor<'_>) -> Option<Finding> {
     }
     let mut finding = Finding::new(
         format!(
-            "Your Homebrew's prefix is not {}.\n\nSome of Homebrew's bottles (binary packages) cannot be used with this prefix.\n",
+            "The installation prefix {} is longer than the default {}.\nSome Homebrew bottles cannot be relocated to this prefix.\n",
+            prefix.display(),
             default.display()
         ),
         remediation(
-            "Consider uninstalling Homebrew and reinstalling into the default prefix.".to_owned(),
+            "Use the default prefix for packages that cannot be relocated.".to_owned(),
             Vec::new(),
         ),
     );
@@ -908,7 +910,7 @@ fn check_user_path_1(doctor: &mut Doctor<'_>) -> Option<Finding> {
         indented(
             &conflicts,
             &format!(
-                "/usr/bin occurs before {bin} in your PATH.\nThis means that system-provided programs will be used instead of those\nprovided by Homebrew.\n\nThe following tools exist at both paths:\n"
+                "/usr/bin occurs before {bin} in your PATH.\nThe following tools in /usr/bin take precedence over those in {bin}.\n"
             ),
         ),
         doctor.path_remediation(&bin),
@@ -919,9 +921,10 @@ fn check_user_path_2(doctor: &mut Doctor<'_>) -> Option<Finding> {
     if path_order(doctor).0 {
         return None;
     }
+    let bin = doctor.prefix_bin();
     Some(Finding::new(
-        "Homebrew's \"bin\" was not found in your PATH.\n",
-        doctor.path_remediation(&doctor.prefix_bin()),
+        format!("{bin} was not found in your PATH.\n"),
+        doctor.path_remediation(&bin),
     ))
 }
 
@@ -940,7 +943,7 @@ fn check_user_path_3(doctor: &mut Doctor<'_>) -> Option<Finding> {
     }
     Some(Finding::new(
         format!(
-            "Homebrew's \"sbin\" was not found in your PATH but you have installed\nformulae that put executables in {}.\n",
+            "{} contains installed executables but was not found in your PATH.\n",
             sbin.display()
         ),
         doctor.path_remediation(&sbin.to_string_lossy()),
