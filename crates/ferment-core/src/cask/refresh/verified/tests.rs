@@ -113,6 +113,16 @@ struct Fixture {
 
 impl Fixture {
     fn app() -> Self {
+        let f = Self::new(input(), catalog());
+        symlink(f.plan.app_path(), f.root.join("1.9/Example.app")).unwrap();
+        f
+    }
+
+    fn pkg() -> Self {
+        Self::new(installer(), pkg_catalog())
+    }
+
+    fn new(request: Value, cask: CaskRecord) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let platform = Platform::detect();
@@ -121,9 +131,9 @@ impl Fixture {
             "HOMEBREW_CACHE" => Some(base.join("cache")),
             _ => None,
         });
-        let plan = Plan::read("example", input().to_string().as_bytes()).unwrap();
+        let plan = Plan::read("example", request.to_string().as_bytes()).unwrap();
         let root = paths.caskroom.join("example");
-        let actions = plan.actions(&catalog()).unwrap();
+        let actions = plan.actions(&cask).unwrap();
         let fixture = Self {
             _temp: dir,
             config: Config { platform, paths },
@@ -132,11 +142,6 @@ impl Fixture {
             actions,
         };
         fixture.seed();
-        symlink(
-            fixture.plan.app_path(),
-            fixture.root.join("1.9/Example.app"),
-        )
-        .unwrap();
         fixture
     }
 
@@ -150,8 +155,10 @@ impl Fixture {
         let mut tab = json!({"loaded_from_internal_api":true,"source":{"tap":"homebrew/cask","version":self.plan.from},
             "uninstall_flight_blocks":false,"uninstall_artifacts":self.actions,
             "installed_on_request":false,"extra":{"version":self.plan.from}});
-        tab["source"]["bundle_short_version"] = json!(&self.plan.from);
-        tab["source"]["bundle_version"] = json!("20");
+        if self.plan.pkg.is_none() {
+            tab["source"]["bundle_short_version"] = json!(&self.plan.from);
+            tab["source"]["bundle_version"] = json!("20");
+        }
         self.save(&tab);
     }
 
@@ -374,4 +381,292 @@ fn do_not_delete_unrecognized_files_beside_the_backup() {
     });
     assert!(out.is_err());
     assert_eq!(fs::read(path.unwrap()).unwrap(), b"another writer");
+}
+
+fn installer() -> Value {
+    let mut plan = input();
+    plan["from"] = json!("1.2.3.9");
+    plan["version"] = json!("1.2.3.10");
+    plan["build"] = json!("10");
+    plan["pkg"] = json!({
+        "file":"Example.pkg","id":"org.example.pkg","release_key":"ReleaseVersion",
+        "channel_key":"ReleaseChannel","channel":"preview"
+    });
+    plan
+}
+
+fn pkg_catalog() -> CaskRecord {
+    CaskRecord {
+        version: Some("1.2.3.10".into()),
+        raw_artifacts: vec![
+            json!([":uninstall",{":pkgutil":"org.example.pkg",":quit":"org.example.App"}]),
+            json!([":pkg", ["Example.pkg"]]),
+            json!([":zap",{":trash":["~/demo"]}]),
+        ],
+        ..catalog()
+    }
+}
+
+#[test]
+fn installer_requires_a_literal_identity_and_exact_version_mapping() {
+    for (key, value) in [
+        ("file", "../Example.pkg"),
+        ("id", "--help"),
+        ("id", "org.example.*"),
+        ("channel_key", "Build.nested"),
+        ("channel_key", "ReleaseVersion"),
+        ("release_key", "CFBundleVersion"),
+        ("release_key", "X] = 1"),
+        ("channel", "preview\""),
+        ("unknown", "x"),
+    ] {
+        let mut data = installer();
+        data["pkg"][key] = json!(value);
+        assert!(
+            Plan::read("example", data.to_string().as_bytes()).is_err(),
+            "{key}"
+        );
+    }
+    for (key, value) in [
+        ("from", json!("1.2.3")),
+        ("version", json!("1.2.4.5.10")),
+        ("build", json!("11")),
+        ("pkg", Value::Null),
+        ("pkg", json!({})),
+        (
+            "pkg",
+            json!([
+                "Example.pkg",
+                "org.example.pkg",
+                "ReleaseVersion",
+                "ReleaseChannel",
+                "preview"
+            ]),
+        ),
+    ] {
+        let mut data = installer();
+        data[key] = value;
+        assert!(
+            Plan::read("example", data.to_string().as_bytes()).is_err(),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn installer_rejects_unpinned_or_executable_actions() {
+    let plan = Plan::read("example", installer().to_string().as_bytes()).unwrap();
+    let mut no_pin = installer();
+    no_pin.as_object_mut().unwrap().remove("pkg");
+    let plain = Plan::read("example", no_pin.to_string().as_bytes()).unwrap();
+    assert!(plain.actions(&pkg_catalog()).is_err());
+    let mut cask = pkg_catalog();
+    cask.raw_artifacts.push(json!([":pkg", ["Example.pkg"]]));
+    assert!(plan.actions(&cask).is_err());
+    assert_eq!(
+        plan.actions(&pkg_catalog()).unwrap(),
+        json!([
+            {"uninstall":[{"pkgutil":"org.example.pkg","quit":"org.example.App"}]},
+            {"zap":[{"trash":["~/demo"]}]}
+        ])
+    );
+    for (index, stanza) in [
+        (0, json!([":uninstall",{":pkgutil":"org.other.pkg"}])),
+        (0, json!([":uninstall",{":pkgutil":["org.example.pkg"]}])),
+        (
+            0,
+            json!([":uninstall",{":pkgutil":"org.example.pkg",":script":"remove"}]),
+        ),
+        (1, json!([":pkg", ["Example.pkg", "extra.pkg"]])),
+        (1, json!([":pkg", ["Other.pkg"]])),
+        (1, json!([":pkg", ["Example.pkg"], {}])),
+        (1, json!([":app", ["Example.app"]])),
+        (2, json!([":zap", {":pkgutil":"org.example.pkg"}])),
+        (2, json!([":postflight", ":empty_block"])),
+    ] {
+        let mut cask = pkg_catalog();
+        cask.raw_artifacts[index] = stanza;
+        assert!(plan.actions(&cask).is_err());
+    }
+}
+
+#[test]
+fn installer_refresh_never_relabels_or_copies_a_payload() {
+    let mut f = Fixture::pkg();
+    let parent = identity(&f.root).unwrap();
+    let old = f.root.join(&f.plan.from);
+    let payload = old.join("Example.pkg");
+    fs::write(&payload, b"original").unwrap();
+    let staged = identity(&payload).unwrap();
+    let mut expected = f.read();
+    let mut checks = 0;
+    f.run(|| {
+        checks += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(checks, 2);
+    expected["source"]["version"] = json!("1.2.3.10");
+    assert_eq!(
+        fs::read(f.receipt()).unwrap(),
+        serde_json::to_vec_pretty(&expected).unwrap()
+    );
+    let current = f.root.join(&f.plan.version);
+    assert_eq!(fs::read_dir(&current).unwrap().count(), 0);
+    let saved = identity(&f.receipt()).unwrap();
+    assert!(matches!(f.run(|| Ok(())).unwrap(), Outcome::Current(_)));
+    assert!(f.run(|| bail!("installer changed")).is_err());
+    assert_eq!(identity(&f.receipt()).unwrap(), saved);
+
+    // A subsequent release can reuse a pre-existing empty stage.
+    f.plan.from = f.plan.version;
+    f.plan.version = "1.2.3.11".into();
+    f.plan.build = "11".into();
+    let next = f.root.join(&f.plan.version);
+    fs::create_dir(&next).unwrap();
+    let empty = identity(&next).unwrap();
+    f.run(|| Ok(())).unwrap();
+    assert_eq!(identity(&next).unwrap(), empty);
+    assert_eq!(identity(&payload).unwrap(), staged);
+    assert_eq!(fs::read(payload).unwrap(), b"original");
+    assert_eq!(identity(&f.root).unwrap(), parent);
+    assert_eq!(f.read()["source"]["version"], "1.2.3.11");
+    assert!(f.backup().is_none());
+}
+
+#[test]
+fn installer_rejects_ambiguous_stages_and_inconsistent_tabs() {
+    for event in [
+        "missing",
+        "redirect",
+        "occupied",
+        "future",
+        "unexpected",
+        "bundle",
+        "uninstall",
+        "linked metadata",
+    ] {
+        let f = Fixture::pkg();
+        let new = f.root.join(&f.plan.version);
+        let mut tab = f.read();
+        match event {
+            "missing" => fs::remove_dir(f.root.join(&f.plan.from)).unwrap(),
+            "redirect" => symlink(f.root.join(&f.plan.from), &new).unwrap(),
+            "occupied" => {
+                fs::create_dir(&new).unwrap();
+                fs::write(new.join("keep"), "payload").unwrap();
+            }
+            "future" => fs::create_dir(f.root.join("1.2.3.11")).unwrap(),
+            "unexpected" => fs::create_dir(f.root.join("1.2.3.9.upgrading")).unwrap(),
+            "bundle" => {
+                tab["source"]["bundle_version"] = json!("9");
+                tab["source"]["bundle_short_version"] = json!(&f.plan.from);
+                f.save(&tab);
+            }
+            "uninstall" => {
+                tab["uninstall_artifacts"][0]["uninstall"][0]["pkgutil"] = json!("org.other.pkg");
+                f.save(&tab);
+            }
+            "linked metadata" => {
+                let other = f.config.paths.prefix.join("other");
+                fs::rename(f.root.join(".metadata"), &other).unwrap();
+                symlink(other, f.root.join(".metadata")).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = fs::read(f.receipt()).unwrap();
+        assert!(
+            f.run(|| panic!("unexpected verification for {event}"))
+                .is_err(),
+            "{event}"
+        );
+        assert_eq!(fs::read(f.receipt()).unwrap(), before);
+        if event == "occupied" {
+            assert_eq!(fs::read(new.join("keep")).unwrap(), b"payload");
+        }
+        assert!(f.backup().is_none());
+    }
+}
+
+#[test]
+fn current_installer_can_still_have_the_original_payload() {
+    let f = Fixture::pkg();
+    f.run(|| Ok(())).unwrap();
+    let current = f.root.join(&f.plan.version);
+    let payload = current.join("Example.pkg");
+    fs::write(&payload, "existing").unwrap();
+    let before = (identity(&f.receipt()).unwrap(), identity(&payload).unwrap());
+    let mut checks = 0;
+    let result = f
+        .run(|| {
+            checks += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(result, Outcome::Current(_)));
+    assert_eq!(checks, 1);
+    assert_eq!(
+        (identity(&f.receipt()).unwrap(), identity(&payload).unwrap()),
+        before
+    );
+    assert_eq!(fs::read(&payload).unwrap(), b"existing");
+    assert!(f.backup().is_none());
+}
+
+#[test]
+fn installer_rollback_removes_only_our_own_empty_stage() {
+    for event in [
+        "receipt", "existing", "occupied", "replaced", "lock", "before", "sibling",
+    ] {
+        let f = Fixture::pkg();
+        let new = f.root.join(&f.plan.version);
+        if event == "existing" {
+            fs::create_dir(&new).unwrap();
+        }
+        let before = fs::read(f.receipt()).unwrap();
+        let mut calls = 0;
+        let outcome = f.run(|| {
+            calls += 1;
+            if calls == 1 && event == "before" {
+                fs::create_dir(&new)?;
+            }
+            if calls == 2 {
+                assert!(new.is_dir());
+                match event {
+                    "receipt" | "existing" => bail!("installer changed"),
+                    "occupied" => fs::write(new.join("keep"), "payload")?,
+                    "sibling" => fs::write(f.root.join("keep"), "unrelated")?,
+                    "replaced" => {
+                        fs::remove_dir(&new)?;
+                        fs::create_dir(&new)?;
+                    }
+                    "lock" => fs::remove_file(f.config.paths.locks().join("example.cask.lock"))?,
+                    _ => unreachable!(),
+                }
+            }
+            Ok(())
+        });
+        assert!(outcome.is_err(), "{event}");
+        assert_eq!(calls, if event == "before" { 1 } else { 2 });
+        assert_eq!(
+            new.is_dir(),
+            !matches!(event, "receipt" | "sibling"),
+            "{event}"
+        );
+        if event == "sibling" {
+            assert_eq!(fs::read(f.root.join("keep")).unwrap(), b"unrelated");
+        }
+        if event == "occupied" {
+            assert_eq!(fs::read(new.join("keep")).unwrap(), b"payload");
+        }
+        if event == "lock" {
+            assert_eq!(
+                fs::read(f.backup().unwrap().join("INSTALL_RECEIPT.json")).unwrap(),
+                before
+            );
+        } else {
+            assert_eq!(fs::read(f.receipt()).unwrap(), before);
+            assert!(f.backup().is_none());
+        }
+    }
 }

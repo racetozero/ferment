@@ -190,6 +190,38 @@ stderr. Retrying the same input rechecks the evidence before reporting
 `current`. A failed check exits nonzero. There is no automatic fallback to a
 less restrictive refresh.
 
+#### Verify an app installed by a package
+
+A compact receipt can omit the original installer action. For an updater
+that independently knows the installer and the signed app's version
+scheme, the same `--expect-stdin` command also accepts this form.
+
+```json
+{
+  "token": "example", "from": "1.2.3.9", "version": "1.2.3.10", "build": "10",
+  "app": "Example.app", "bundle_id": "org.example.App", "team_id": "ABC123DE45",
+  "pkg": {
+    "file": "Example.pkg", "id": "org.example.pkg",
+    "release_key": "ReleaseVersion", "channel_key": "ReleaseChannel",
+    "channel": "preview"
+  }
+}
+```
+
+Both versions must have four decimal components. Here the signed
+`ReleaseVersion` must be `1.2.3`, `CFBundleVersion` must be `10` and
+`ReleaseChannel` must be `preview`. The system installer receipt must
+match the package ID and build, with volume `/` and location `Applications`.
+
+Only the exact sequence of uninstall, one plain `pkg` and zap is supported.
+The installer filename and literal `pkgutil` ID must match the signed
+catalog. Scripts, multiple packages and changed removal actions are refused.
+
+Only `.metadata` is exchanged. A new version needs an empty staging
+directory. Prior staged files stay under their original versions and may
+remain after a normal uninstall. This command never runs an installer or
+modifies the macOS installer database.
+
 ### Third-party taps
 
 ferment reads tap formulae and casks with its own Ruby interpreter. It never
