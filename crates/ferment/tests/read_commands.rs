@@ -172,7 +172,11 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fm"));
+        self.program(env!("CARGO_BIN_EXE_fm"))
+    }
+
+    fn program(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
         command
             .env_clear()
             .env("HOME", self.root.join("home"))
@@ -777,6 +781,100 @@ fn search_matches_names_and_fails_without_hits() {
         stdout(&fixture.run(&["desc", "foo-alias"])),
         "foo: Foo tool\n"
     );
+}
+
+// script(1) gives fm a real terminal while the test captures its output.
+fn terminal_info(fixture: &Fixture, name: &str, emoji: bool) -> String {
+    let mut command = fixture.program("script");
+    #[cfg(target_os = "macos")]
+    command.args(["-q", "/dev/null", env!("CARGO_BIN_EXE_fm"), "info", name]);
+    #[cfg(not(target_os = "macos"))]
+    command
+        .env("FM_BIN", env!("CARGO_BIN_EXE_fm"))
+        .env("FM_NAME", name)
+        .args(["-qec", r#""$FM_BIN" info "$FM_NAME""#, "/dev/null"]);
+    if !emoji {
+        command.env("HOMEBREW_NO_EMOJI", "1");
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    stdout(&output)
+}
+
+#[test]
+fn info_marks_outdated_dependencies_only_on_a_terminal() {
+    let fixture = Fixture::new();
+    fixture.keg("libbar", "1.0", true, false, &[]);
+    let text = terminal_info(&fixture, "foo", true);
+    assert!(text.contains("Required (1): libbar ↑"), "{text}");
+    fixture.keg("foo", "1.2_1", true, true, &["libbar"]);
+    let text = terminal_info(&fixture, "foo", false);
+    assert!(text.contains("Required (1): libbar (upgradable)"), "{text}");
+    let piped = stdout(&fixture.run(&["info", "foo"]));
+    assert!(piped.contains("Required (1): libbar\n"), "{piped}");
+
+    fixture.keg("libbar", "2.0", true, false, &[]);
+    let text = terminal_info(&fixture, "foo", true);
+    assert!(text.contains("Required (1): libbar ✔"), "{text}");
+}
+
+#[test]
+fn info_checks_the_resolved_dependency_and_the_installed_requirements() {
+    let mut payload: serde_json::Value = serde_json::from_str(PAYLOAD).unwrap();
+    payload["formula_aliases"]["bar-alias"] = "libbar".into();
+    payload["formulae"]["foo"]["stable_dependencies"] =
+        serde_json::json!(["bar-alias", "lonely", {"buildtool": ":optional"}]);
+    let fixture = Fixture::with_payload(&payload.to_string());
+    fixture.keg("foo", "1.0", true, true, &[]);
+    fixture.keg("libbar", "1.0", true, false, &[]);
+    fixture.keg("buildtool", "1.0", true, false, &[]);
+    set_tap(&fixture, "buildtool", "1.0", "acme/tools");
+    let text = terminal_info(&fixture, "foo", true);
+    assert!(
+        text.lines()
+            .any(|l| l.ends_with("Required (2): bar-alias ↑, lonely")),
+        "{text}"
+    );
+    assert!(text.contains("Optional (1): buildtool ✔"), "{text}");
+    fixture.keg("foo", "1.1", true, true, &["homebrew/core/lonely"]);
+    let text = terminal_info(&fixture, "foo", true);
+    assert!(
+        text.contains("Required (2): bar-alias ↑, lonely ✘"),
+        "{text}"
+    );
+}
+
+#[test]
+fn info_uses_only_cached_core_versions_for_a_tap_formula() {
+    let fixture = Fixture::new();
+    let dir = fixture
+        .prefix()
+        .join("Library/Taps/acme/homebrew-tools/Formula");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("widget.rb"),
+        r#"class Widget < Formula
+  url "https://widget.example/widget-1.0.tar.gz"
+  sha256 "aa"
+  depends_on "libbar"
+end
+"#,
+    )
+    .unwrap();
+    let trust = fixture.root.join("home/.homebrew");
+    std::fs::create_dir_all(&trust).unwrap();
+    std::fs::write(
+        trust.join("trust.json"),
+        r#"{"trustedformulae":["acme/tools/widget"]}"#,
+    )
+    .unwrap();
+    fixture.keg("libbar", "1.0", true, false, &[]);
+    let text = terminal_info(&fixture, "acme/tools/widget", true);
+    assert!(text.contains("Required: libbar ↑"), "{text}");
+    std::fs::remove_dir_all(fixture.root.join("cache")).unwrap();
+    let text = terminal_info(&fixture, "acme/tools/widget", true);
+    assert!(text.contains("Required: libbar ✔"), "{text}");
+    assert!(!fixture.root.join("cache/api").exists());
 }
 
 #[test]
