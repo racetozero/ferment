@@ -13,7 +13,7 @@ use crate::cmd::Ctx;
 use anyhow::{Context as _, Result, bail};
 use app::{App, Effect, Installed, Package};
 use crossterm::event::{self, Event, KeyEventKind};
-use ferment_core::query::installed::{InstalledCask, Rack};
+use ferment_core::query::installed::{InstalledCask, racks};
 use ferment_core::{cellar, outdated, ui};
 use std::io::IsTerminal as _;
 
@@ -113,9 +113,8 @@ fn catalog(ctx: &mut Ctx) -> Result<Vec<Package>> {
 fn installed(ctx: &mut Ctx) -> Vec<Installed> {
     let paths = ctx.config.paths.clone();
     let index = ctx.index().ok();
-    let mut out: Vec<Installed> = cellar::installed_formulae(&paths)
+    let mut out: Vec<Installed> = racks(&paths)
         .into_iter()
-        .filter_map(|name| Rack::read(&paths, &name))
         .map(|rack| {
             let latest = index
                 .and_then(|index| Some((index, index.formula_id(&rack.name)?)))

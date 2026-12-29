@@ -9,6 +9,28 @@ fn normalize(word: &str) -> Vec<char> {
         .collect()
 }
 
+/// Whether `word` shares too few characters with `wanted` to come near
+/// `threshold`, whatever their order. `letters` has a bit for each character
+/// of `wanted`, which is ASCII. This refuses most of a dictionary without
+/// normalizing it.
+fn too_different(word: &str, wanted: &[char], letters: u128, threshold: f64) -> bool {
+    if !word.is_ascii() {
+        return false;
+    }
+    let (mut length, mut shared) = (0, 0);
+    for byte in word.bytes().filter(|byte| *byte != b'@') {
+        length += 1;
+        shared += usize::from(letters >> byte.to_ascii_lowercase() & 1 == 1);
+    }
+    if length == 0 || shared == 0 {
+        return threshold > 0.0;
+    }
+    let matches = shared.min(wanted.len()) as f64;
+    let jaro = (matches / length as f64 + matches / wanted.len() as f64 + 1.0) / 3.0;
+    // The largest prefix bonus, and room for rounding.
+    jaro + 0.4 * (1.0 - jaro) + 1e-9 < threshold
+}
+
 fn jaro(a: &[char], b: &[char]) -> f64 {
     let (short, long) = if a.len() > b.len() { (b, a) } else { (a, b) };
     let range = if long.len() > 3 {
@@ -95,16 +117,27 @@ fn levenshtein(a: &[char], b: &[char]) -> usize {
 }
 
 /// The words of `dictionary` that look like `input`, best match first, with
-/// the same thresholds as `DidYouMean::SpellChecker#correct`.
+/// the same thresholds as `DidYouMean::SpellChecker#correct`. A word that
+/// the dictionary repeats counts once, at its first place.
 pub fn correct<'a>(dictionary: impl IntoIterator<Item = &'a str>, input: &str) -> Vec<&'a str> {
     let wanted = normalize(input);
     let threshold = if wanted.len() > 3 { 0.834 } else { 0.77 };
+    let letters = wanted
+        .iter()
+        .try_fold(0u128, |bits, ch| {
+            ch.is_ascii().then(|| bits | 1 << u32::from(*ch))
+        })
+        .filter(|_| !wanted.is_empty());
+    let mut seen = std::collections::HashSet::new();
     let mut words: Vec<(f64, &str, Vec<char>)> = dictionary
         .into_iter()
         .filter(|word| *word != input)
+        .filter(|word| {
+            letters.is_none_or(|letters| !too_different(word, &wanted, letters, threshold))
+        })
         .filter_map(|word| {
             let normalized = normalize(word);
-            (jaro_winkler(&normalized, &wanted) >= threshold).then(|| {
+            (jaro_winkler(&normalized, &wanted) >= threshold && seen.insert(word)).then(|| {
                 // Ruby sorts by the distance of the word as written.
                 let raw: Vec<char> = word.chars().collect();
                 (jaro_winkler(&raw, &wanted), word, normalized)
@@ -152,6 +185,32 @@ mod tests {
         assert_eq!(correct(dictionary, "foo"), ["fox", "fop", "fio"]);
         assert!(correct(dictionary, "nosuch").contains(&"ouch"));
         assert_eq!(to_sentence(&["a", "b", "c"]), "a, b or c");
+    }
+
+    #[test]
+    fn the_quick_refusal_never_refuses_a_close_word() {
+        let mut state = 7u32;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as usize % below
+        };
+        for _ in 0..200_000 {
+            let mut word = || -> String {
+                (0..random(9))
+                    .map(|_| char::from(b"abcD@-1"[random(7)]))
+                    .collect()
+            };
+            let (word, wanted) = (word(), normalize(&word()));
+            let letters = wanted
+                .iter()
+                .fold(0u128, |bits, ch| bits | 1 << u32::from(*ch));
+            for threshold in [0.77, 0.834] {
+                if !wanted.is_empty() && too_different(&word, &wanted, letters, threshold) {
+                    let score = jaro_winkler(&normalize(&word), &wanted);
+                    assert!(score < threshold, "{word} {wanted:?} {score}");
+                }
+            }
+        }
     }
 
     #[test]

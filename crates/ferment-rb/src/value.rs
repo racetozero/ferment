@@ -575,7 +575,9 @@ fn compare_tokens(x: &VersionToken<'_>, y: &VersionToken<'_>) -> Ordering {
 /// rule matches the whole URL, a stem rule matches the file name without
 /// its extension. `underscores` turns `1_39_0` into `1.39.0`.
 struct VersionRule {
-    regex: regex::Regex,
+    pattern: String,
+    /// Compiled when a URL first tries this rule: most match an early one.
+    regex: std::sync::OnceLock<regex::Regex>,
     whole_url: bool,
     underscores: bool,
 }
@@ -631,7 +633,8 @@ static VERSION_RULES: std::sync::LazyLock<Vec<VersionRule>> = std::sync::LazyLoc
         .into_iter()
         .enumerate()
         .map(|(i, (whole_url, pattern))| VersionRule {
-            regex: regex::Regex::new(&pattern).expect("valid version rule"),
+            pattern,
+            regex: std::sync::OnceLock::new(),
             whole_url,
             underscores: i == 4,
         })
@@ -705,7 +708,10 @@ pub(crate) fn version_from_url(url: &str) -> Option<String> {
     };
     VERSION_RULES.iter().find_map(|rule| {
         let text = if rule.whole_url { spec } else { stem };
-        let found = rule.regex.captures(text)?.get(1)?.as_str();
+        let regex = rule
+            .regex
+            .get_or_init(|| regex::Regex::new(&rule.pattern).expect("valid version rule"));
+        let found = regex.captures(text)?.get(1)?.as_str();
         if found.is_empty() {
             return None;
         }

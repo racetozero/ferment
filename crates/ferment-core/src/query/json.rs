@@ -536,13 +536,19 @@ fn installed_kegs(rack: &Rack) -> Vec<Value> {
         .collect()
 }
 
-/// brew's `Formula#to_hash` for a core formula.
-pub fn formula(config: &Config, index: &Index, id: FormulaId) -> anyhow::Result<Value> {
+/// brew's `Formula#to_hash` for a core formula, installed as `rack`
+/// ([`super::installed::core_rack`]).
+pub fn formula(
+    config: &Config,
+    index: &Index,
+    id: FormulaId,
+    rack: Option<&Rack>,
+) -> anyhow::Result<Value> {
     let bytes = index.formula_json(id)?;
     let record: Value = serde_json::from_slice(&bytes)?;
     let name = index.formula_name(id);
-    let outdated = super::installed::core_rack(&config.paths, name)
-        .is_some_and(|rack| !crate::outdated::outdated_kegs(index, &rack, id).is_empty());
+    let outdated =
+        rack.is_some_and(|rack| !crate::outdated::outdated_kegs(index, rack, id).is_empty());
     Ok(formula_object(
         config,
         &record,
@@ -553,6 +559,7 @@ pub fn formula(config: &Config, index: &Index, id: FormulaId) -> anyhow::Result<
             tap_git_head: Some(index.meta.formula_tap_git_head.clone()),
             ruby_source_path: ruby_source_path(name),
             outdated,
+            rack,
         },
     ))
 }
@@ -574,8 +581,10 @@ pub fn tap_formula(config: &Config, formula: &crate::tap::TapFormula) -> Value {
         }
     };
     let tap = formula.tap.full();
-    let outdated = Rack::read(&config.paths, &formula.name)
-        .filter(|rack| rack.tap() == Some(tap.as_str()))
+    let rack =
+        Rack::read(&config.paths, &formula.name).filter(|rack| rack.tap() == Some(tap.as_str()));
+    let outdated = rack
+        .as_ref()
         .is_some_and(|rack| !rack.kegs.iter().any(|keg| keg.version == pkg_version));
     formula_object(
         config,
@@ -591,6 +600,7 @@ pub fn tap_formula(config: &Config, formula: &crate::tap::TapFormula) -> Value {
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             outdated,
+            rack: rack.as_ref(),
         },
     )
 }
@@ -603,6 +613,8 @@ struct Origin<'a> {
     tap_git_head: Option<String>,
     ruby_source_path: String,
     outdated: bool,
+    /// The installed kegs that came from `tap`.
+    rack: Option<&'a Rack>,
 }
 
 fn formula_object(config: &Config, record: &Value, origin: &Origin<'_>) -> Value {
@@ -896,13 +908,12 @@ fn formula_object(config: &Config, record: &Value, origin: &Origin<'_>) -> Value
             .replace(cellar.as_ref(), "$HOMEBREW_CELLAR")
     });
     object.insert("caveats".into(), caveats.into());
-    let rack =
-        Rack::read(paths, name).filter(|rack| rack.tap().unwrap_or("homebrew/core") == origin.tap);
-    let installed = rack.as_ref().map(installed_kegs).unwrap_or_default();
+    let rack = origin.rack;
+    let installed = rack.map(installed_kegs).unwrap_or_default();
     object.insert("installed".into(), installed.into());
     object.insert(
         "linked_keg".into(),
-        rack.as_ref().and_then(|rack| rack.linked.clone()).into(),
+        rack.and_then(|rack| rack.linked.clone()).into(),
     );
     object.insert(
         "pinned".into(),

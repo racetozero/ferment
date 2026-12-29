@@ -27,6 +27,11 @@ fn fingerprint(path: &Path) -> Option<(u64, u64)> {
 /// Write `bytes` to `path` through a temporary file and a rename, so readers
 /// never see a partial file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_parts_atomic(path, &[bytes])
+}
+
+/// [`write_atomic`] of `parts`, one after the other.
+pub(crate) fn write_parts_atomic(path: &Path, parts: &[&[u8]]) -> Result<()> {
     let parent = path
         .parent()
         .context("a cache path has no parent directory")?;
@@ -34,8 +39,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("create the cache directory {}", parent.display()))?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("create a temporary file in {}", parent.display()))?;
-    std::io::Write::write_all(&mut temp, bytes)
-        .with_context(|| format!("write {}", path.display()))?;
+    for part in parts {
+        std::io::Write::write_all(&mut temp, part)
+            .with_context(|| format!("write {}", path.display()))?;
+    }
     // Temporary files are private (0600); cached files are ordinary 0644
     // files, so a file a formula installs from the cache gets brew's mode.
     use std::os::unix::fs::PermissionsExt as _;
@@ -53,9 +60,20 @@ fn rebuild_from_jws(config: &Config, tag: &str) -> Result<()> {
     let jws = index::jws_path(&api, tag);
     let bytes = std::fs::read(&jws).with_context(|| format!("read {}", jws.display()))?;
     let payload = index::verify_jws(&bytes)?;
-    let source = fingerprint(&jws).unwrap_or_default();
-    let built = index::build(&payload, &config.platform, source)?;
-    write_atomic(&index::index_path(&api, tag), &built)
+    drop(bytes);
+    write_index(config, tag, &payload)
+}
+
+/// Index the payload of the signed file on disk.
+fn write_index(config: &Config, tag: &str, payload: &str) -> Result<()> {
+    let api = config.paths.api_cache();
+    let source = fingerprint(&index::jws_path(&api, tag)).unwrap_or_default();
+    index::write(
+        &index::index_path(&api, tag),
+        payload,
+        &config.platform,
+        source,
+    )
 }
 
 /// Whether the API file is older than `HOMEBREW_AUTO_UPDATE_SECS` (default one day).
@@ -164,7 +182,11 @@ pub async fn update(config: &Config, force: bool) -> Result<UpdateOutcome> {
         .await
         .with_context(|| format!("read the response from {url}"))?;
     let envelope = if gzipped {
-        let mut decoded = Vec::with_capacity(body.len() * 4);
+        // The last four bytes hold the decoded size; deflate reaches 1032:1.
+        let size = body
+            .last_chunk()
+            .map_or(0, |size| u32::from_le_bytes(*size) as usize);
+        let mut decoded = Vec::with_capacity(size.min(body.len().saturating_mul(1032)));
         flate2::read::MultiGzDecoder::new(&body[..])
             .read_to_end(&mut decoded)
             .with_context(|| format!("decompress the gzip response from {url}"))?;
@@ -172,6 +194,7 @@ pub async fn update(config: &Config, force: bool) -> Result<UpdateOutcome> {
     } else {
         body.to_vec()
     };
+    drop(body);
     let config = config.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         let payload = index::verify_jws(&envelope)?;
@@ -180,10 +203,8 @@ pub async fn update(config: &Config, force: bool) -> Result<UpdateOutcome> {
             write_atomic(&etag_path, etag.as_bytes())?;
             write_atomic(&jws.with_extension("json.etag.url"), url.as_bytes())?;
         }
-        let source = fingerprint(&jws).unwrap_or_default();
-        let built = index::build(&payload, &config.platform, source)?;
-        write_atomic(&index::index_path(&config.paths.api_cache(), &tag), &built)?;
-        Ok(())
+        drop(envelope);
+        write_index(&config, &tag, &payload)
     })
     .await
     .context("the index build task stopped unexpectedly")??;

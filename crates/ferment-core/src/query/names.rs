@@ -4,7 +4,7 @@
 use super::installed::Rack;
 use super::spell;
 use crate::config::Paths;
-use crate::index::{CaskId, FormulaId, Index};
+use crate::index::{CaskId, FormulaId, Index, formula_flags};
 use std::path::{Path, PathBuf};
 
 /// Which kinds a named argument may resolve to (`--formula` / `--cask`).
@@ -293,7 +293,8 @@ pub fn possible_names(index: &Index, id: FormulaId) -> Vec<String> {
     let name = index.formula_name(id);
     let mut names = vec![name.to_owned()];
     names.extend(index.aliases_of(name).into_iter().map(str::to_owned));
-    if let Ok(bytes) = index.formula_json(id)
+    if index.formula_flags(id) & formula_flags::HAS_OLD_NAMES != 0
+        && let Ok(bytes) = index.formula_json(id)
         && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Some(oldnames) = value.get("oldnames").and_then(|v| v.as_array())
     {

@@ -1397,9 +1397,8 @@ end
             },
         })
         .to_string();
-        let built = crate::index::build(&payload, &config.platform, (0, 0)).unwrap();
         let file = root.join("index.bin");
-        std::fs::write(&file, built).unwrap();
+        crate::index::write(&file, &payload, &config.platform, (0, 0)).unwrap();
         let index = Index::open(&file).unwrap();
         let tokens = |greedy: Greedy| -> Vec<String> {
             outdated(&config, &index, None, greedy)

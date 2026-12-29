@@ -2,17 +2,16 @@
 //! column layout, install-status marks and the terminal width.
 
 use std::io::IsTerminal as _;
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 pub fn stdout_is_tty() -> bool {
     static TTY: OnceLock<bool> = OnceLock::new();
     *TTY.get_or_init(|| std::io::stdout().is_terminal())
 }
 
-/// Terminal width as brew finds it: `COLUMNS`, then `stty size` on the
-/// inherited standard input, then the window size of standard output or
-/// error (brew's `tput cols`; ncurses' `tput` is not on every Linux), then 80.
+/// Terminal width as brew finds it: `COLUMNS`, then the window size of
+/// standard input (brew's `stty size`), then of standard output or error
+/// (brew's `tput cols`), then 80.
 pub fn width() -> usize {
     static WIDTH: OnceLock<usize> = OnceLock::new();
     *WIDTH.get_or_init(|| {
@@ -22,29 +21,16 @@ pub fn width() -> usize {
         {
             return columns;
         }
-        let run = |program: &str, args: &[&str]| {
-            Command::new(program)
-                .args(args)
-                .stdin(Stdio::inherit())
-                .stderr(Stdio::null())
-                .output()
-                .ok()
-                .and_then(|output| String::from_utf8(output.stdout).ok())
-        };
-        run("/bin/stty", &["size"])
-            .and_then(|text| {
-                text.split_whitespace()
-                    .nth(1)
-                    .and_then(|cols| cols.parse().ok())
-            })
-            .or_else(|| {
-                [rustix::stdio::stdout(), rustix::stdio::stderr()]
-                    .into_iter()
-                    .find_map(|fd| rustix::termios::tcgetwinsize(fd).ok())
-                    .map(|size| usize::from(size.ws_col))
-            })
-            .filter(|cols: &usize| *cols > 0)
-            .unwrap_or(80)
+        [
+            rustix::stdio::stdin(),
+            rustix::stdio::stdout(),
+            rustix::stdio::stderr(),
+        ]
+        .into_iter()
+        .find_map(|fd| rustix::termios::tcgetwinsize(fd).ok())
+        .map(|size| usize::from(size.ws_col))
+        .filter(|cols: &usize| *cols > 0)
+        .unwrap_or(80)
     })
 }
 
@@ -244,13 +230,20 @@ pub fn utc_time(seconds: u64, format: &str) -> Option<String> {
     Some(time.strftime(format).to_string())
 }
 
-/// Today's date in the local time zone (read from `/etc/localtime`), `YYYY-MM-DD`.
-pub fn local_date() -> String {
-    let zone = std::fs::read("/etc/localtime")
+/// The local time zone, read from `/etc/localtime`.
+pub(crate) static LOCAL_ZONE: LazyLock<jiff::tz::TimeZone> = LazyLock::new(|| {
+    std::fs::read("/etc/localtime")
         .ok()
         .and_then(|data| jiff::tz::TimeZone::tzif("localtime", &data).ok())
-        .unwrap_or(jiff::tz::TimeZone::UTC);
-    zone.to_datetime(jiff::Timestamp::now()).date().to_string()
+        .unwrap_or(jiff::tz::TimeZone::UTC)
+});
+
+/// Today's date in the local time zone, `YYYY-MM-DD`.
+pub fn local_date() -> String {
+    LOCAL_ZONE
+        .to_datetime(jiff::Timestamp::now())
+        .date()
+        .to_string()
 }
 
 /// `YYYY-MM-DD` plus `months`, clamped to the month's last day (Ruby's `Date#>>`).

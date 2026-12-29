@@ -4,9 +4,13 @@
 use crate::config::Paths;
 use crate::version::compare_pkg_versions;
 use anyhow::{Context as _, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 /// One installed version directory, `Cellar/<name>/<version>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +38,24 @@ impl Keg {
     }
 }
 
+/// The threads that read directories and receipts. Opening a file takes a
+/// kernel-wide lock on macOS: more than four threads save almost no time and
+/// use much more of the processor.
+static SCANNERS: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        // As much as the main thread has: a scan may evaluate a formula.
+        .stack_size(8 << 20)
+        .build()
+        .expect("start 4 threads to read the Cellar; raise the process limit (`ulimit -u`)")
+});
+
+/// `f` of every item, in order, for an `f` that mostly waits for the file
+/// system.
+pub fn scan<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Send + Sync) -> Vec<R> {
+    SCANNERS.install(|| items.par_iter().with_max_len(4).map(&f).collect())
+}
+
 fn dir_names(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -46,20 +68,24 @@ fn dir_names(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Every directory in the Cellar, sorted, also those that hold no keg.
+pub fn rack_names(paths: &Paths) -> Vec<String> {
+    let mut names = dir_names(&paths.cellar);
+    names.sort_unstable();
+    names
+}
+
 /// Names of every rack in the Cellar, sorted.
 pub fn installed_formulae(paths: &Paths) -> Vec<String> {
-    let mut names: Vec<String> = dir_names(&paths.cellar)
-        .into_iter()
-        .filter(|name| {
-            // A rack with no keg is not installed (brew ignores empty racks).
-            std::fs::read_dir(paths.cellar.join(name)).is_ok_and(|mut entries| {
-                entries.any(|entry| {
-                    entry.is_ok_and(|e| !e.file_name().to_string_lossy().starts_with('.'))
-                })
-            })
+    let mut names = rack_names(paths);
+    // A rack with no keg is not installed (brew ignores empty racks).
+    let mut has_keg = scan(&names, |name| {
+        std::fs::read_dir(paths.cellar.join(name)).is_ok_and(|mut entries| {
+            entries.any(|entry| entry.is_ok_and(|e| !e.file_name().as_bytes().starts_with(b".")))
         })
-        .collect();
-    names.sort_unstable();
+    })
+    .into_iter();
+    names.retain(|_| has_keg.next() == Some(true));
     names
 }
 
@@ -245,33 +271,73 @@ pub fn cask_versions(paths: &Paths, token: &str) -> Vec<String> {
     versions.into_iter().map(|(_, version)| version).collect()
 }
 
+/// What a directory tree holds. Files with several names are kept apart,
+/// because only the whole tree shows which names are the same file.
+#[derive(Default)]
+struct Tree {
+    /// Names of files, except `.DS_Store`.
+    files: u64,
+    /// Bytes of everything that is not in `linked`.
+    bytes: u64,
+    /// `((device, inode), bytes)` of every counted name of a hard-linked file.
+    linked: Vec<((u64, u64), u64)>,
+}
+
+impl Tree {
+    fn read(dir: &Path, directory_links: bool) -> Tree {
+        let mut tree = Tree::default();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return tree;
+        };
+        let mut dirs = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            let is_file = if meta.is_dir() {
+                dirs.push(entry.path());
+                false
+            } else {
+                entry.file_name() != ".DS_Store"
+                    && !(directory_links && meta.is_symlink() && entry.path().is_dir())
+            };
+            tree.files += u64::from(is_file);
+            if is_file && meta.nlink() > 1 {
+                tree.linked.push(((meta.dev(), meta.ino()), meta.len()));
+            } else {
+                tree.bytes += meta.len();
+            }
+        }
+        dirs.par_iter()
+            .map(|dir| Tree::read(dir, directory_links))
+            .reduce(Tree::default, Tree::join)
+            .join(tree)
+    }
+
+    fn join(mut self, mut other: Tree) -> Tree {
+        self.files += other.files;
+        self.bytes += other.bytes;
+        self.linked.append(&mut other.linked);
+        self
+    }
+}
+
+/// `(file names, bytes, extra names)` of the tree below `dir`, which is not
+/// followed out of by symlinks. Bytes count each file once; extra names are
+/// the hard links beyond the first of each file. With `directory_links`, a
+/// symlink to a directory is a directory and not a file.
+pub(crate) fn tree_usage(dir: &Path, directory_links: bool) -> (u64, u64, u64) {
+    let mut tree = SCANNERS.install(|| Tree::read(dir, directory_links));
+    let names = tree.linked.len();
+    tree.linked.sort_unstable();
+    tree.linked.dedup_by_key(|(inode, _)| *inode);
+    let bytes = tree.linked.iter().map(|(_, bytes)| bytes).sum::<u64>() + tree.bytes;
+    (tree.files, bytes, (names - tree.linked.len()) as u64)
+}
+
 /// Count files (not directories, not `.DS_Store`) and total bytes, like
 /// brew's `abv`. Hard links are counted once.
 pub fn disk_usage(path: &Path) -> (u64, u64) {
-    use std::collections::HashSet;
-    use std::os::unix::fs::MetadataExt as _;
-    let mut files = 0;
-    let mut bytes = 0;
-    let mut seen = HashSet::new();
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino())) {
-                continue;
-            }
-            bytes += meta.len();
-            if meta.is_dir() {
-                stack.push(entry.path());
-            } else if entry.file_name() != ".DS_Store" {
-                files += 1;
-            }
-        }
-    }
-    (files, bytes)
+    let (names, bytes, extra) = tree_usage(path, false);
+    (names - extra, bytes)
 }
 
 /// brew's `abv` text: `92 files, 4.5MB` (base-1000 units).

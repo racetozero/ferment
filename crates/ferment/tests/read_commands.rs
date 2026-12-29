@@ -59,8 +59,8 @@ impl Fixture {
             meta.mtime() as u64 * 1_000_000_000 + meta.mtime_nsec() as u64,
         );
         let platform = ferment_core::config::Platform::detect();
-        let index = ferment_core::index::build(payload, &platform, fingerprint).unwrap();
-        std::fs::write(internal.join(format!("packages.{TAG}.fmidx")), index).unwrap();
+        let index = internal.join(format!("packages.{TAG}.fmidx"));
+        ferment_core::index::write(&index, payload, &platform, fingerprint).unwrap();
         for dir in [
             "prefix/Cellar",
             "prefix/Caskroom",

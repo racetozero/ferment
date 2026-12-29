@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::download::{self, BottleJob};
 use crate::index::{FormulaId, Index, formula_flags};
 use crate::link::{self, LinkOptions};
+use crate::query::installed::Rack;
 use crate::receipt::{self, DepEntry, ReceiptInput};
 use crate::relocate::{self, KegRelocation};
 use crate::ui;
@@ -1120,8 +1121,10 @@ pub fn unneeded_dependencies(config: &Config, index: &Index) -> Vec<String> {
     let mut required: HashSet<String> = HashSet::new();
     let mut on_request: HashSet<String> = HashSet::new();
     let mut receipts: HashMap<String, Option<cellar::Receipt>> = HashMap::new();
-    for name in &installed {
-        let receipt = cellar::current_keg(&config.paths, name).and_then(|keg| keg.receipt());
+    let read = cellar::scan(&installed, |name| {
+        cellar::current_keg(&config.paths, name).and_then(|keg| keg.receipt())
+    });
+    for (name, receipt) in installed.iter().zip(read) {
         if receipt
             .as_ref()
             .is_none_or(|receipt| receipt.installed_on_request != Some(false))
@@ -1178,13 +1181,13 @@ pub fn unneeded_kegs(config: &Config, name: &str) -> Vec<Keg> {
 }
 
 /// Installed core formulae that `fm outdated` reports (pinned ones included).
-pub fn outdated_names(config: &Config, index: &Index) -> Vec<String> {
-    crate::query::installed::racks(&config.paths)
-        .into_iter()
+pub fn outdated_names(racks: &[Rack], index: &Index) -> Vec<String> {
+    racks
+        .iter()
         .filter(|rack| rack.tap().is_none())
         .filter_map(|rack| {
             let id = index.formula_id(&rack.name)?;
-            crate::outdated::formula(index, &rack, id).map(|outdated| outdated.name)
+            crate::outdated::formula(index, rack, id).map(|outdated| outdated.name)
         })
         .collect()
 }
