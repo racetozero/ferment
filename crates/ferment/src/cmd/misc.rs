@@ -49,9 +49,10 @@ pub fn tab(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
             .join(name)
             .join(".metadata/INSTALL_RECEIPT.json");
         match keg {
-            Some(keg) => targets.push((name.clone(), keg.receipt_path())),
+            Some(keg) => targets.push((name.clone(), keg.receipt_path(), false)),
             None if !formula_only && paths.caskroom.join(name).is_dir() => {
-                targets.push((name.clone(), cask_receipt))
+                cellar::check_package_name(name)?;
+                targets.push((name.clone(), cask_receipt, true))
             }
             None => not_installed.push(name.clone()),
         }
@@ -75,14 +76,40 @@ pub fn tab(ctx: &mut Ctx, args: &mut Args) -> Result<u8> {
     } else {
         "not installed on request"
     };
-    for (name, receipt) in targets {
-        let Some(current) = Receipt::read(&receipt) else {
+    for (name, receipt, cask) in targets {
+        // Serialize read-modify-write with cask upgrades and receipt refreshes.
+        let _lock = if cask {
+            let root = paths.caskroom.join(&name).canonicalize()?;
+            if root.parent() != Some(paths.caskroom.canonicalize()?.as_path()) {
+                bail!("Invalid cask directory for {name}");
+            }
+            let token = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("invalid cask name")?;
+            Some(
+                ferment_core::install::package_lock(&ctx.config, token, "cask")?
+                    .context("cannot open the cask lock")?,
+            )
+        } else {
+            None
+        };
+        // Casks store runtime_dependencies as an object, not the formula
+        // receipt's array. Only the request flag matters here.
+        let current = if cask {
+            ferment_core::cask::state::read_json(&receipt)
+                .filter(serde_json::Value::is_object)
+                .map(|tab| tab["installed_on_request"].as_bool().unwrap_or(true))
+        } else {
+            Receipt::read(&receipt).map(|r| r.on_request())
+        };
+        let Some(current) = current else {
             bail!(
                 "Tab file for {name} does not exist or is not valid JSON: {}\nReinstall it with `fm reinstall {name}` to write a new one",
                 receipt.display()
             );
         };
-        if current.on_request() == wanted {
+        if current == wanted {
             ui::ohai(&format!("{name} is already marked as {status}."));
             continue;
         }
