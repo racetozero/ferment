@@ -74,7 +74,9 @@ receipts for apps that updated themselves. Refresh uses only the cached
 index and local taps. It never installs or downloads a package.
 
       --expect-stdin   Require one trusted JSON identity and version plan
-                       on stdin (macOS, official casks only, see README)
+                       on stdin (macOS, official casks only). A single
+                       installer also requires explicit package details.
+                       See the README for both input formats.
       --json           With --refresh, report each cask and its receipt status",
     ),
     (

@@ -37,11 +37,20 @@ pub(super) fn verify(plan: &Plan) -> Result<()> {
     let path = plan.app_path();
     let plist = path.join("Contents/Info.plist");
     let data = read_file(&plist, 4 << 20)?;
-    let fields = [
+    let mut fields = vec![
         ("CFBundleIdentifier", plan.bundle_id.as_str()),
-        ("CFBundleShortVersionString", plan.version.as_str()),
         ("CFBundleVersion", plan.build.as_str()),
     ];
+    if let Some(pkg) = &plan.pkg {
+        let (release, _) = plan
+            .version
+            .rsplit_once('.')
+            .context("expected release and build")?;
+        fields.push((&pkg.release_key, release));
+        fields.push((&pkg.channel_key, &pkg.channel));
+    } else {
+        fields.push(("CFBundleShortVersionString", &plan.version));
+    }
     check_strings(&data, &fields)?;
     // Every interpolation is restricted by Plan::read. Bind the same values
     // to the signed code, including both the code and plist identifiers.
@@ -63,6 +72,13 @@ pub(super) fn verify(plan: &Plan) -> Result<()> {
         | Flags::NO_NETWORK_ACCESS;
     code.check_validity(flags, &requirement)
         .context("application signature or publisher differs")?;
+    if let Some(pkg) = &plan.pkg {
+        let output = Command::new("/usr/sbin/pkgutil")
+            .args(["--pkg-info-plist", &pkg.id])
+            .output()?;
+        ensure!(output.status.success(), "missing installer receipt");
+        installer_receipt(&output.stdout, &pkg.id, &plan.build)?;
+    }
     ensure!(
         read_file(&plist, 4 << 20)? == data,
         "application metadata changed"
@@ -70,9 +86,45 @@ pub(super) fn verify(plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+fn installer_receipt(data: &[u8], id: &str, build: &str) -> Result<()> {
+    check_strings(
+        data,
+        &[
+            ("pkgid", id),
+            ("pkg-version", build),
+            ("volume", "/"),
+            ("install-location", "Applications"),
+        ],
+    )
+    .context("installer receipt differs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn require_literal_installer_fields_even_when_other_keys_contain_dates() {
+        let plist = r#"<plist version="1.0"><dict>
+            <key>pkgid</key><string>org.example.pkg</string>
+            <key>pkg-version</key><string>42</string>
+            <key>volume</key><string>/</string>
+            <key>install-location</key><string>Applications</string>
+            <key>install-time</key><date>2024-05-01T00:00:00Z</date>
+        </dict></plist>"#;
+        let check = |s: &str| installer_receipt(s.as_bytes(), "org.example.pkg", "42");
+        check(plist).unwrap();
+        for (from, to) in [
+            ("org.example.pkg", "org.example.other"),
+            ("<string>42</string>", "<integer>42</integer>"),
+            ("<string>42</string>", "<string>41</string>"),
+            ("<string>/</string>", "<string>/Volumes/Other</string>"),
+            ("<string>Applications", "<string>/Applications"),
+            ("<key>pkgid", "<key>other"),
+        ] {
+            assert!(check(&plist.replace(from, to)).is_err(), "{from}");
+        }
+    }
+
     #[test]
     fn require_top_level_plist_strings() {
         for (value, ok) in [

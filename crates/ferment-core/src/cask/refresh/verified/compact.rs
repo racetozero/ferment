@@ -46,6 +46,18 @@ struct Source<'a> {
     bundle_version: Option<&'a str>,
 }
 
+impl Plan {
+    // A plain app record includes the staged symlink. For an installer
+    // only the metadata tree moves. No installer payload is ever copied.
+    fn metadata(&self) -> &Path {
+        Path::new(if self.pkg.is_some() { "" } else { ".metadata" })
+    }
+
+    fn version_roots(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(Path::new("")).chain(self.pkg.is_none().then(|| self.metadata()))
+    }
+}
+
 impl Tree {
     pub(super) fn read(root: &Path) -> Result<Self> {
         fn visit(tree: &mut Tree, root: &Path, name: &Path) -> Result<()> {
@@ -121,21 +133,22 @@ impl Tree {
             copied.status.success() && Self::read(ready)? == *self,
             "receipt changed during copy"
         );
-        for dir in [ready.to_owned(), ready.join(".metadata")] {
+        for base in plan.version_roots() {
+            let dir = ready.join(base);
             fs::rename(dir.join(&plan.from), dir.join(&plan.version))?;
         }
-        let tab = Path::new(".metadata/INSTALL_RECEIPT.json");
+        let tab = plan.metadata().join("INSTALL_RECEIPT.json");
         let mut file = fs::File::options()
             .write(true)
             .custom_flags(super::NO_LINKS | libc::O_NONBLOCK)
-            .open(ready.join(tab))?;
+            .open(ready.join(&tab))?;
         let metadata = file.metadata()?;
         ensure!(
             metadata.is_file() && metadata.nlink() == 1,
             "unexpected staged receipt"
         );
         file.set_len(0)?;
-        file.write_all(after.file(tab)?)?;
+        file.write_all(after.file(&tab)?)?;
         file.sync_all()?;
         Ok(())
     }
@@ -148,7 +161,7 @@ impl Tree {
     }
 
     pub(super) fn updated(&self, plan: &Plan, actions: &Value) -> Result<Option<Self>> {
-        let metadata = PathBuf::from(".metadata");
+        let metadata = plan.metadata().to_owned();
         let tab = metadata.join("INSTALL_RECEIPT.json");
         let data = self.file(&tab)?;
         let receipt: Receipt<'_> = serde_json::from_slice(data).context("invalid receipt")?;
@@ -216,13 +229,15 @@ impl Tree {
             }
             expected.insert(config);
         }
-        let link = Path::new(old).join(&plan.app);
-        ensure!(
-            matches!(self.0.get(&link), Some(Entry::Link(_,path)) if path.as_os_str() == plan.app_path().as_os_str()),
-            "unexpected staged link"
-        );
-        expected.insert(PathBuf::from(old));
-        expected.insert(link);
+        if plan.pkg.is_none() {
+            let link = Path::new(old).join(&plan.app);
+            ensure!(
+                matches!(self.0.get(&link), Some(Entry::Link(_,path)) if path.as_os_str() == plan.app_path().as_os_str()),
+                "unexpected staged link"
+            );
+            expected.insert(PathBuf::from(old));
+            expected.insert(link);
+        }
         ensure!(
             expected.iter().eq(self.0.keys()),
             "unrecognized receipt entries"
@@ -240,7 +255,8 @@ impl Tree {
                 );
             }
             (Some(short), Some(build))
-                if short == old
+                if plan.pkg.is_none()
+                    && short == old
                     && (if current {
                         build == plan.build
                     } else {
@@ -270,8 +286,9 @@ impl Tree {
                 *data = bytes.clone();
             }
             let mut next = name.clone();
-            for prefix in [&folder, Path::new(old)] {
-                if let Ok(suffix) = name.strip_prefix(prefix) {
+            for base in plan.version_roots() {
+                let prefix = base.join(old);
+                if let Ok(suffix) = name.strip_prefix(&prefix) {
                     next = prefix.with_file_name(&plan.version);
                     if !suffix.as_os_str().is_empty() {
                         next.push(suffix);

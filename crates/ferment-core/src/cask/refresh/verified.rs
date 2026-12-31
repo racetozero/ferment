@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 mod compact;
 #[cfg(target_os = "macos")]
 mod macos;
+mod stages;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +28,45 @@ struct Plan {
     bundle_id: String,
     team_id: String,
     build: String,
+    pkg: Option<Installer>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Installer {
+    file: String,
+    id: String,
+    release_key: String,
+    channel_key: String,
+    channel: String,
+}
+
+impl Installer {
+    fn valid(&self, plan: &Plan) -> bool {
+        // Keys are top-level plist strings, also used in a signing requirement.
+        let key = |s: &str| {
+            s.len() <= 64
+                && s.starts_with(|c: char| c.is_ascii_alphabetic())
+                && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                && !matches!(s, "CFBundleVersion" | "CFBundleIdentifier")
+        };
+        basename(&self.file, ".pkg")
+            && identifier(&self.id)
+            && self.id.contains('.')
+            && self.id.starts_with(|c: char| c.is_ascii_alphabetic())
+            && key(&self.release_key)
+            && key(&self.channel_key)
+            && self.release_key != self.channel_key
+            && !self.channel.is_empty()
+            && self.channel.len() <= 64
+            && self
+                .channel
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            && plan.from.split('.').count() == 4
+            && plan.version.split('.').count() == 4
+            && plan.version.rsplit('.').next() == Some(plan.build.as_str())
+    }
 }
 
 fn numeric(s: &str) -> bool {
@@ -69,7 +109,8 @@ impl Plan {
         );
         // Struct deserialization alone also accepts positional arrays.
         ensure!(
-            serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v.is_object()),
+            serde_json::from_slice::<Value>(&bytes)
+                .is_ok_and(|v| v.is_object() && v.get("pkg").is_none_or(Value::is_object)),
             "Invalid usage: expected a receipt object"
         );
         let plan: Self = serde_json::from_slice(&bytes)
@@ -86,7 +127,8 @@ impl Plan {
                 && numeric(&plan.build)
                 && plan.from.contains('.')
                 && plan.version.contains('.')
-                && advances(&plan.from, &plan.version),
+                && advances(&plan.from, &plan.version)
+                && plan.pkg.as_ref().is_none_or(|pkg| pkg.valid(&plan)),
             "Invalid usage: invalid identity or version transition"
         );
         Ok(plan)
@@ -112,9 +154,24 @@ impl Plan {
             "no exact signed catalog match"
         );
         let mut raw = cask.raw_artifacts.as_slice();
+        if let Some(pkg) = &self.pkg {
+            let [remove, install, zap] = raw else {
+                bail!("expected uninstall, one installer and zap");
+            };
+            ensure!(
+                install == &json!([":pkg", [&pkg.file]])
+                    && remove[1][":pkgutil"].as_str() == Some(&pkg.id),
+                "unexpected installer or package identifier"
+            );
+            // Compact receipts retain the removal instructions, not the pkg.
+            return Ok(Value::Array(vec![
+                directive(remove, "uninstall", Some(&pkg.id))?,
+                directive(zap, "zap", None)?,
+            ]));
+        }
         let mut actions = Vec::new();
         if raw.first().is_some_and(|a| a[0] == ":uninstall") {
-            actions.push(directive(&raw[0], "uninstall")?);
+            actions.push(directive(&raw[0], "uninstall", None)?);
             raw = &raw[1..];
         }
         ensure!(
@@ -123,13 +180,13 @@ impl Plan {
         );
         actions.push(json!({"app":[&self.app]}));
         if let [_, zap] = raw {
-            actions.push(directive(zap, "zap")?);
+            actions.push(directive(zap, "zap", None)?);
         }
         Ok(Value::Array(actions))
     }
 }
 
-fn directive(tuple: &Value, name: &str) -> Result<Value> {
+fn directive(tuple: &Value, name: &str, pkg_id: Option<&str>) -> Result<Value> {
     ensure!(
         tuple.as_array().is_some_and(|a| a.len() == 2) && tuple[0] == format!(":{name}"),
         "unexpected cask directive"
@@ -138,7 +195,8 @@ fn directive(tuple: &Value, name: &str) -> Result<Value> {
     for (key, value) in tuple[1].as_object().context("invalid directive")? {
         let key = key.strip_prefix(':').context("invalid directive key")?;
         ensure!(
-            matches!(key, "quit" | "launchctl" | "delete" | "trash" | "rmdir")
+            (matches!(key, "quit" | "launchctl" | "delete" | "trash" | "rmdir")
+                || (key == "pkgutil" && pkg_id.is_some() && value.as_str() == pkg_id))
                 && (value.is_string()
                     || value
                         .as_array()
@@ -265,7 +323,12 @@ fn transact(
     let paths = &config.paths;
     let token = &plan.token;
     crate::cask::guard(&paths.caskroom)?;
-    let root = paths.caskroom.join(token);
+    let rack = paths.caskroom.join(token);
+    let root = if plan.pkg.is_some() {
+        rack.join(".metadata")
+    } else {
+        rack.clone()
+    };
     ensure!(
         directory(&root) && root.canonicalize()? == root,
         "missing or redirected cask directory"
@@ -285,10 +348,18 @@ fn transact(
     let id = identity(&root)?;
     let before = compact::Tree::read(&root)?;
     let next = before.updated(plan, actions)?;
+    let mut stages = plan
+        .pkg
+        .as_ref()
+        .map(|_| stages::Stages::inspect(&rack, plan, next.is_none()))
+        .transpose()?;
     let unchanged =
         |path: &Path, tree: &compact::Tree| compact::Tree::read(path).is_ok_and(|t| t == *tree);
     let Some(after) = next else {
         verify()?;
+        if let Some(stages) = &stages {
+            stages.check()?;
+        }
         ensure!(
             allowed() && identity(&root)? == id && unchanged(&root, &before),
             "cask changed during verification"
@@ -322,10 +393,27 @@ fn transact(
         unchanged(&root, &before) && identity(&root)? == id && allowed(),
         "cask changed while staging"
     );
-    exchange(&root, &ready)?;
+    let mut publish = || -> Result<()> {
+        if let Some(stages) = &mut stages {
+            stages.prepare(temp.path())?;
+            ensure!(
+                allowed() && identity(&root)? == id && unchanged(&root, &before),
+                "cask changed during installer staging"
+            );
+        }
+        exchange(&root, &ready)
+    };
+    if let Err(error) = publish() {
+        if let Some(stages) = &stages
+            && owns_lock()
+        {
+            stages.undo()?;
+        }
+        return Err(error);
+    }
     // Until both snapshots are confirmed, never let TempDir drop the backup.
     let backup = temp.keep();
-    let checked = verify();
+    let checked = verify().and_then(|_| stages.as_ref().map_or(Ok(()), |s| s.check()));
     if !owns_lock()
         || identity(&root).ok() != Some(replacement)
         || identity(&ready).ok() != Some(id)
@@ -356,6 +444,11 @@ fn transact(
         );
         fs::remove_dir_all(&ready)?;
         fs::remove_dir(&backup)?;
+        if let Some(stages) = &stages
+            && owns_lock()
+        {
+            stages.undo()?;
+        }
         checked?;
         bail!("pin changed during receipt refresh");
     }
